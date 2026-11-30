@@ -843,10 +843,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return
         scheduler = self.scheduler
         runnable = sum(1 for request in scheduler.running if not request.is_finished())
+        sched_ms = getattr(scheduler, "_lwd_sched_dur_s", 0.0) * 1000
+        update_ms = getattr(scheduler, "_lwd_update_dur_s", 0.0) * 1000
         lwd_logger.info(
-            "[Lwd][perf] stall-step gap=%.0fms running=%d waiting=%d "
+            "[Lwd][perf] stall-step gap=%.0fms sched=%.0fms update=%.0fms "
+            "exec_wait=%.0fms running=%d waiting=%d "
             "batch_queue=%d pending_c2e=%d recv_rows_total=%d",
             (now - last) * 1000,
+            sched_ms,
+            update_ms,
+            max(0.0, (now - last) * 1000 - sched_ms - update_ms),
             runnable,
             len(scheduler.waiting),
             len(self.batch_queue) if self.batch_queue is not None else 0,
