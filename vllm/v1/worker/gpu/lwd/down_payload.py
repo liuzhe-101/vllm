@@ -52,6 +52,9 @@ class LwdDownPayloadBuilder:
         )
 
     def build(self, batch: LwdDownBatch) -> LwdDownPayload | None:
+        import time
+
+        _t0 = time.monotonic()
         sampled = batch.sampled_token_ids
         if sampled.dim() != 2:
             return None
@@ -62,12 +65,14 @@ class LwdDownPayloadBuilder:
             )
             batch = batch._replace(sampled_token_ids=sampled)
         valid = batch.valid_rows[: len(batch.req_ids)].astype(bool)
+        _t_pre = time.monotonic()
         if batch.num_draft_tokens_per_req is None:
             selection = self._pack_plain_rows(batch, valid)
         else:
             selection = self._pack_spec_rows(batch, valid)
         if selection is None:
             return None
+        _t_pack = time.monotonic()
         hidden_packet, ranks_list, counts_dev, seg_lens_host = selection
         if seg_lens_host is not None:
             assert counts_dev is not None
@@ -79,6 +84,17 @@ class LwdDownPayloadBuilder:
         ready_event = torch.cuda.Event()
         ready_event.record()
         req_ids = [req_id for req_id, keep in zip(batch.req_ids, valid) if keep]
+        from vllm.lwd_logger import lwd_logger
+
+        pack_inner = getattr(self, "_lwd_pack_timings", None)
+        if pack_inner is not None:
+            lwd_logger.info(
+                "[Lwd][perf] pack-v2 rows=%d pre=%.2f inner=%s tail=%.2fms",
+                hidden_packet.shape[0],
+                (_t_pre - _t0) * 1000,
+                "/".join(f"{value:.2f}" for value in pack_inner),
+                (time.monotonic() - _t_pack) * 1000,
+            )
         return LwdDownPayload(
             hidden_packet,
             meta_dev,
@@ -91,6 +107,9 @@ class LwdDownPayloadBuilder:
     def _pack_plain_rows(
         self, batch: LwdDownBatch, valid: np.ndarray
     ) -> LwdDownSelection | None:
+        import time
+
+        _t0 = time.monotonic()
         idx = np.nonzero(valid)[0].tolist()
         if not idx:
             return None
@@ -98,13 +117,23 @@ class LwdDownPayloadBuilder:
         logits = batch.logits if full_cover else batch.logits[idx]
         sampled = batch.sampled_token_ids
         sampled = sampled[:, 0] if full_cover else sampled[idx][:, 0]
+        _t_sel = time.monotonic()
         ranks = [self._rank_encoder.encode(logits, sampled)]
+        _t_enc = time.monotonic()
         hidden_packet = torch.cat([batch.sample_hidden_states[i : i + 1] for i in idx])
+        self._lwd_pack_timings = (
+            (_t_sel - _t0) * 1000,
+            (_t_enc - _t_sel) * 1000,
+            (time.monotonic() - _t_enc) * 1000,
+        )
         return LwdDownSelection(hidden_packet, ranks, None, None)
 
     def _pack_spec_rows(
         self, batch: LwdDownBatch, valid: np.ndarray
     ) -> LwdDownSelection | None:
+        import time
+
+        _t0 = time.monotonic()
         assert batch.num_draft_tokens_per_req is not None
         seg_lens_np = batch.num_draft_tokens_per_req.astype(np.int32) + 1
         seg_starts = np.cumsum(seg_lens_np) - seg_lens_np
@@ -130,6 +159,7 @@ class LwdDownPayloadBuilder:
         sel_d = buf[2 * n_rows : 3 * n_rows]
         vidx_d = buf[3 * n_rows : 3 * n_rows + n_valid]
         vlen_d = buf[3 * n_rows + n_valid :]
+        _t_idx_end = time.monotonic()
         sampled = batch.sampled_token_ids
         sampled_rows = sampled[req_d, pos_d]
         if n_rows == total_rows:
@@ -138,9 +168,16 @@ class LwdDownPayloadBuilder:
         else:
             logits = batch.logits[sel_d]
             hidden_packet = batch.sample_hidden_states[sel_d]
+        _t_gather = time.monotonic()
         ranks = [self._rank_encoder.encode(logits, sampled_rows)]
+        _t_enc = time.monotonic()
         counts_all = (sampled != -1).sum(dim=1)
         counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
+        self._lwd_pack_timings = (
+            (_t_gather - _t_idx_end) * 1000,
+            (_t_enc - _t_gather) * 1000,
+            (time.monotonic() - _t_enc) * 1000,
+        )
         return LwdDownSelection(
             hidden_packet,
             ranks,
