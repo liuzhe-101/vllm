@@ -32,12 +32,6 @@ from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc, EngineShutdownState
-
-# Stall-step attribution threshold: steady-state profiling showed normal
-# steps at ~73ms and 24% of steps stalling 450-700ms; only gaps above this
-# threshold emit the attribution line (VLLM_LWD_LOG_LEVEL=info).
-_LWD_STALL_TRACE_S = 0.3
-
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
     LwdCloudLedger,
 )
@@ -810,7 +804,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         MQ -> gate readiness predicate); the rest is native."""
         self._lwd_poll_coordination()
         self._lwd_drain_irecv_completions()
-        self._lwd_trace_stall()
         engine_core_outputs, model_executed = super().step_with_batch_queue()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
@@ -821,44 +814,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         the head of the step, the rest is native."""
         self._lwd_poll_coordination()
         self._lwd_drain_irecv_completions()
-        self._lwd_trace_stall()
         engine_core_outputs, model_executed = super().step()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
         return engine_core_outputs, model_executed
-
-    def _lwd_trace_stall(self) -> None:
-        """One attribution line when the step interval exceeds 300ms.
-
-        Steady-state profiling showed ~24% of cloud steps stall 450-700ms;
-        this snapshot names what the engine could see at the head of the
-        stalled step: runnable requests, waiting depth, batch queue depth,
-        undelivered c2e, and total arrived prompt rows. Read-only state
-        sampling, no behavior change.
-        """
-        now = time.monotonic()
-        last = getattr(self, "_lwd_last_step_ts", None)
-        self._lwd_last_step_ts = now
-        if last is None or now - last < _LWD_STALL_TRACE_S:
-            return
-        scheduler = self.scheduler
-        runnable = sum(1 for request in scheduler.running if not request.is_finished())
-        sched_ms = getattr(scheduler, "_lwd_sched_dur_s", 0.0) * 1000
-        update_ms = getattr(scheduler, "_lwd_update_dur_s", 0.0) * 1000
-        lwd_logger.info(
-            "[Lwd][perf] stall-step gap=%.0fms sched=%.0fms update=%.0fms "
-            "exec_wait=%.0fms running=%d waiting=%d "
-            "batch_queue=%d pending_c2e=%d recv_rows_total=%d",
-            (now - last) * 1000,
-            sched_ms,
-            update_ms,
-            max(0.0, (now - last) * 1000 - sched_ms - update_ms),
-            runnable,
-            len(scheduler.waiting),
-            len(self.batch_queue) if self.batch_queue is not None else 0,
-            len(scheduler.pending_c2e),
-            sum(scheduler.lwd_recv_rows.values()),
-        )
 
     def _lwd_publish_finished_usage(self, engine_core_outputs: Any) -> None:
         records = self.scheduler.lwd_finished_records

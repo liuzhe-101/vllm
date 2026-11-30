@@ -562,23 +562,6 @@ class LwdCloudScheduler(LwdBaseScheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        # Duration for the stall-step decomposition probe (read by
-        # LwdCloudEngineCore._lwd_trace_stall in the next step line).
-        import time as _time
-
-        _started = _time.monotonic()
-        try:
-            return self._lwd_update_from_output_inner(
-                scheduler_output, model_runner_output
-            )
-        finally:
-            self._lwd_update_dur_s = _time.monotonic() - _started
-
-    def _lwd_update_from_output_inner(
-        self,
-        scheduler_output: SchedulerOutput,
-        model_runner_output: ModelRunnerOutput,
-    ) -> dict[int, EngineCoreOutputs]:
         nonce_snapshot = {
             request_id: getattr(request, "lwd_prefix_nonce", 0)
             for request_id, request in self.requests.items()
