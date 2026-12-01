@@ -18,12 +18,10 @@ import msgspec
 
 T = TypeVar("T")
 
-# Version 6: LwdC2eNotify drops `top_id_ths` and gains `aux_num_elements`.
-# Per-token ranks moved from this message into the DOWN frame's int32 aux
-# segment `[flat ranks | per-request segment lengths]`. An old edge would
-# decode a notify whose ranks never arrive, so mixed versions fail the
-# handshake instead of serving a broken replay.
-LWD_MESSAGE_VERSION = 6
+# Version 5: LwdRequestNotify carries `structured_outputs`. An old cloud would
+# drop the constraint silently (msgspec skips unknown fields on decode), so
+# mixed versions fail the handshake instead of serving unstructured output.
+LWD_MESSAGE_VERSION = 5
 
 LWD_NOT_FINISHED = -1
 """`LwdC2eNotify.finish_reasons` value of a request still running."""
@@ -270,16 +268,14 @@ class LwdRefillNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-
 
 
 class LwdC2eNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
-    """Cloud -> edge. Scheduler confirmation of one cloud step.
+    """Cloud -> edge. Metadata of one cloud step.
 
-    Arrives around the step's DOWN frame so the edge can post a receive of
-    the exact size. `hidden_num_elements == 0` only finishes requests. The
-    per-token ranks do not ride this message: they travel in the DOWN
-    frame's int32 aux segment `[flat ranks | per-request seg lens]`,
-    announced by `aux_num_elements`.
+    Arrives before the step's hidden states so the edge can post a receive of
+    the exact size. `hidden_num_elements == 0` only finishes requests.
     """
 
     hidden_num_elements: int
+    top_id_ths: list[list[int]]
     num_accepted_tokens: list[int]
     req_ids: list[str]
     finish_reasons: list[int] = []
@@ -293,9 +289,6 @@ class LwdC2eNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg
     edge skips sampling."""
     prefix_nonces: list[int] = []
     """Generation of each request row, aligned with req_ids."""
-    aux_num_elements: int = 0
-    """int32 elements of the DOWN frame's aux segment (flat ranks followed by
-    one segment length per request); 0 when the step sends no DOWN frame."""
 
 
 LwdEdgeToCloudMessage: TypeAlias = (

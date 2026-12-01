@@ -24,15 +24,10 @@ class LwdDownBatch(NamedTuple):
 
 
 class LwdDownPayload(NamedTuple):
-    """One connection's DOWN output of a step.
-
-    `hidden` rides the frame's main segment. `aux` is the int32 aux segment
-    `[flat token ranks | one segment length per request]` that lets the edge
-    replay the sampler without any control-plane hop for the ranks.
-    """
-
     hidden: torch.Tensor
-    aux: torch.Tensor
+    meta_dev: torch.Tensor
+    seg_lens_host: list[int] | None
+    ready_event: torch.cuda.Event
     req_ids: list[str]
     connection: LwdConnectionId = LwdConnectionId(0, 0, 0)
 
@@ -40,7 +35,8 @@ class LwdDownPayload(NamedTuple):
 class LwdDownSelection(NamedTuple):
     hidden_packet: torch.Tensor
     ranks: list[torch.Tensor]
-    seg_lens: list[int] | None
+    counts_dev: torch.Tensor | None
+    seg_lens_host: list[int] | None
 
 
 @dataclass
@@ -72,15 +68,25 @@ class LwdDownPayloadBuilder:
             selection = self._pack_spec_rows(batch, valid)
         if selection is None:
             return None
-        hidden_packet, ranks_list, seg_lens = selection
-        if seg_lens is None:
-            # Plain rows: exactly one rank row per valid request.
-            seg_dev = torch.ones(int(valid.sum()), dtype=torch.int32, device=self.device)
+        hidden_packet, ranks_list, counts_dev, seg_lens_host = selection
+        if seg_lens_host is not None:
+            assert counts_dev is not None
+            meta_dev = torch.cat(ranks_list + [counts_dev])
         else:
-            seg_dev = torch.as_tensor(seg_lens, dtype=torch.int32, device=self.device)
-        aux = torch.cat(ranks_list + [seg_dev])
+            n_req = int(valid.sum())
+            counts_dev = torch.ones(n_req, dtype=torch.int32, device=self.device)
+            meta_dev = torch.cat(ranks_list + [counts_dev, counts_dev])
+        ready_event = torch.cuda.Event()
+        ready_event.record()
         req_ids = [req_id for req_id, keep in zip(batch.req_ids, valid) if keep]
-        return LwdDownPayload(hidden_packet, aux, req_ids, batch.connection)
+        return LwdDownPayload(
+            hidden_packet,
+            meta_dev,
+            seg_lens_host,
+            ready_event,
+            req_ids,
+            batch.connection,
+        )
 
     def _pack_plain_rows(
         self, batch: LwdDownBatch, valid: np.ndarray
@@ -94,7 +100,7 @@ class LwdDownPayloadBuilder:
         sampled = sampled[:, 0] if full_cover else sampled[idx][:, 0]
         ranks = [self._rank_encoder.encode(logits, sampled)]
         hidden_packet = torch.cat([batch.sample_hidden_states[i : i + 1] for i in idx])
-        return LwdDownSelection(hidden_packet, ranks, None)
+        return LwdDownSelection(hidden_packet, ranks, None, None)
 
     def _pack_spec_rows(
         self, batch: LwdDownBatch, valid: np.ndarray
@@ -115,10 +121,15 @@ class LwdDownPayloadBuilder:
             np.cumsum(valid_lens) - valid_lens, valid_lens
         )
         row_sel_np = np.repeat(starts, valid_lens) + pos_idx_np
-        indices = np.concatenate([req_idx_np, pos_idx_np, row_sel_np])
+        indices = np.concatenate(
+            [req_idx_np, pos_idx_np, row_sel_np, valid_indices, valid_lens]
+        )
         buf = self._index_staging.stage_to_device(indices, indices.size)
+        n_valid = valid_indices.size
         req_d, pos_d = buf[:n_rows], buf[n_rows : 2 * n_rows]
         sel_d = buf[2 * n_rows : 3 * n_rows]
+        vidx_d = buf[3 * n_rows : 3 * n_rows + n_valid]
+        vlen_d = buf[3 * n_rows + n_valid :]
         sampled = batch.sampled_token_ids
         sampled_rows = sampled[req_d, pos_d]
         if n_rows == total_rows:
@@ -128,4 +139,11 @@ class LwdDownPayloadBuilder:
             logits = batch.logits[sel_d]
             hidden_packet = batch.sample_hidden_states[sel_d]
         ranks = [self._rank_encoder.encode(logits, sampled_rows)]
-        return LwdDownSelection(hidden_packet, ranks, valid_lens.tolist())
+        counts_all = (sampled != -1).sum(dim=1)
+        counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
+        return LwdDownSelection(
+            hidden_packet,
+            ranks,
+            counts_dev,
+            valid_lens.tolist(),
+        )

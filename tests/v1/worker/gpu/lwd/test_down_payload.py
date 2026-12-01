@@ -46,8 +46,8 @@ def test_plain_down_payload_preserves_valid_request_layout() -> None:
 
     assert payload is not None
     assert payload.hidden.tolist() == [[1.0, 2.0], [5.0, 6.0]]
-    assert payload.aux.tolist() == [0, 0, 1, 1]
-    assert payload.aux.dtype == torch.int32
+    assert payload.meta_dev.tolist() == [0, 0, 1, 1, 1, 1]
+    assert payload.seg_lens_host is None
     assert payload.req_ids == ["a", "c"]
 
 
@@ -73,7 +73,8 @@ def test_spec_down_payload_truncates_rejected_rows() -> None:
 
     assert payload is not None
     assert payload.hidden.shape == (4, 3)
-    assert payload.aux.tolist() == [0, 2, 0, 0, 3, 1]
+    assert payload.meta_dev.tolist() == [0, 2, 0, 0, 2, 1]
+    assert payload.seg_lens_host == [3, 1]
     assert payload.req_ids == ["a", "b"]
 
 
@@ -113,5 +114,6 @@ def test_spec_down_payload_masks_unwritten_sampled_tail() -> None:
     payload = builder.build(batch)
 
     assert payload is not None
-    assert payload.aux.tolist() == [0, 0, 0, 0, 3, 1]
+    assert payload.meta_dev.tolist() == [0, 0, 0, 0, 1, 1]
+    assert payload.seg_lens_host == [3, 1]
     assert sampled_token_ids.tolist() == [[1, 99, 2], [3, 2, -1]]

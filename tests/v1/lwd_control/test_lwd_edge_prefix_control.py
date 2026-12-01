@@ -381,6 +381,7 @@ def test_stale_c2e_is_ignored_and_current_generation_delivers() -> None:
     scheduler.vllm_config = None
     stale = LwdC2eNotify(
         hidden_num_elements=0,
+        top_id_ths=[[]],
         num_accepted_tokens=[0],
         req_ids=["r"],
         finish_reasons=[int(FinishReason.ABORT)],
@@ -395,6 +396,7 @@ def test_stale_c2e_is_ignored_and_current_generation_delivers() -> None:
 
     current = LwdC2eNotify(
         hidden_num_elements=1,
+        top_id_ths=[[]],
         num_accepted_tokens=[1],
         req_ids=["r"],
         finish_reasons=[LWD_NOT_FINISHED],

@@ -167,10 +167,10 @@ scheduler 仍以实际提交的 `new_token_ids` 校正 accepted 数，不把设�
 
 worker 对每个 payload：
 
-- 仅在它属于本 rank 的 early-recv/down endpoint 时提交 DOWN send（hidden 主段 + int32 meta aux 段同帧/同 seqno）；
+- 仅在它属于本 rank 的 early-recv/down endpoint 时提交 DOWN send；
 - 每个连接独立分配 seqno；
-- 输出 rank 将全部连接的 host-only carrier `(req_ids, hidden_numel, aux_numel, seqno)` 放入 `lwd_down_carriers`——不含设备张量与完成事件，输出线程不再收割；
-- scheduler 由 carrier 组装 `LwdC2eNotify`（确认消息：committed/finish/nonces + 帧尺寸），ranks 本体始终在数据面。
+- 输出 rank 将全部连接的 device meta 放入 `lwd_down_carriers`，ready events 按连接保存；
+- executor output thread 等待事件并收割 host meta，scheduler 最终看到与 V1 相同的多连接载体。
 
 `AsyncModelRunnerOutput.get_model_runner_output()` 提供内部 `ModelRunnerOutput` 的公开访问，worker 与 executor 操作同一个对象，不新增第二套 DOWN carrier 或私有兼容别名。
 

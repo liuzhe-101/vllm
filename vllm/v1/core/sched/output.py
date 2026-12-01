@@ -41,7 +41,7 @@ else:
 
 class LwdBatchType(enum.Enum):
     LWD_EMBED = "lwd_embed"  # prefill send: token_ids -> embeddings
-    LWD_UNEMBED = "lwd_unembed"  # token recovery: batched hidden + frame aux ranks -> tokens
+    LWD_UNEMBED = "lwd_unembed"  # token recovery: batched hidden + top_id_ths -> tokens
 
 
 @dataclass
@@ -84,9 +84,9 @@ class LwdUnembedBatch:
     out_token_idxs: list[list[int]] = field(
         default_factory=list
     )  # per request: generation ordinal of each token (order-preserving emit)
-    aux_num_elements: int = 0
-    """int32 elements of the DOWN frame's aux segment `[flat ranks | per-request
-    seg lens]`; parsed on the device by the unembed execution."""
+    # Per request: rank of the received Nth most probable token
+    # (position in the descending logits order).
+    top_id_ths: list[list[int]] = field(default_factory=list)
     token_ids: list[list[int]] = field(
         default_factory=list
     )  # diagnostic bypass: per-request accepted token ids from cloud (skip-sample mode)

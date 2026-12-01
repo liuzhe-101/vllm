@@ -29,7 +29,7 @@
 - `vllm/model_executor/models/utils.py::make_layers` 已有 LWD 分支: `lwd_config.role == "edge"` 时 `start_layer = end_layer = 0`, 边侧全部层为 `PPMissingLayer` — 等价老代码 `(0,0)` 切分 (embed + lm_head only).
 - pp=1 集中式运行, 建组由 `vllm/distributed/lwd/` 从拓扑推导 (`lwd_check_parallel_config`).
 - 控制面 `vllm/v1/lwd_control/lwd_comm/` (ROUTER/DEALER), 请求逐字段过 wire (`LWD_SAMPLING_FIELDS`).
-- rank-replay 数据面全链路 (DOWN 帧 ranks aux 段, 回放), 批型 `LwdBatchType/LwdEmbedBatch/LwdUnembedBatch`.
+- rank-replay 数据面全链路 (`LwdC2eMeta`, `top_id_ths`, 回放), 批型 `LwdBatchType/LwdEmbedBatch/LwdUnembedBatch`.
 - 原生结构化输出机制完备: `StructuredOutputManager` (含 `grammar_init`), `SamplingParams.structured_outputs`, bitmask 生成与施加.
 
 **缺失 (本迁移要补)**:

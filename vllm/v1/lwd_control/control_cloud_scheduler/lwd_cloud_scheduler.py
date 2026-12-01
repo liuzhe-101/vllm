@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import torch
+
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import (
@@ -47,19 +49,17 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
 
-LwdDownCarrier = tuple[list[str], int, int, int]
-"""Host-only entry of ModelRunnerOutput.lwd_down_carriers:
-(req_ids, hidden_num_elements, aux_num_elements, down_seqno). The ranks
-themselves ride the DOWN frame's aux segment, so the carrier never holds a
-device tensor and the output path never waits on the sampler stream."""
+LwdDownCarrier = tuple[torch.Tensor, list[str], int, int]
+"""Finished entry of ModelRunnerOutput.lwd_down_carriers harvested by the
+executor output thread."""
 
 
 @dataclass
 class LwdC2eMeta:
-    """Scheduler-side step metadata assembled from a DOWN carrier."""
+    """Step metadata unpacked from the cloud worker's DOWN carrier."""
 
     hidden_num_elements: int
-    aux_num_elements: int
+    top_id_ths: list[list[int]]
     num_accepted_tokens: list[int]
     req_ids: list[str]
     down_seqno: int
@@ -576,7 +576,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         carriers = getattr(model_runner_output, "lwd_down_carriers", None)
         if carriers:
             for carrier in carriers:
-                self._lwd_append_carrier_c2e(carrier, engine_core_outputs, nonce_snapshot)
+                self._lwd_append_carrier_c2e(
+                    carrier[:4], engine_core_outputs, nonce_snapshot
+                )
         elif LwdControlDiag.disable_down_enabled():
             self._lwd_append_diag_c2e(engine_core_outputs, nonce_snapshot)
         return engine_core_outputs
@@ -602,19 +604,13 @@ class LwdCloudScheduler(LwdBaseScheduler):
         engine_core_outputs: dict[int, EngineCoreOutputs],
         nonce_snapshot: dict[str, int],
     ) -> None:
-        req_ids, hidden_numel, aux_numel, seqno = carrier
+        meta = self._lwd_carrier_to_meta(carrier)
         committed = {
             out.request_id: len(out.new_token_ids)
             for outputs in engine_core_outputs.values()
             for out in outputs.outputs
         }
-        meta = LwdC2eMeta(
-            hidden_num_elements=hidden_numel,
-            aux_num_elements=aux_numel,
-            num_accepted_tokens=[committed.get(rid, 0) for rid in req_ids],
-            req_ids=list(req_ids),
-            down_seqno=seqno,
-        )
+        meta.num_accepted_tokens = [committed.get(rid, 0) for rid in meta.req_ids]
         LwdControlDiag.cloud_step(self, meta, engine_core_outputs)
         finish_reasons = self._lwd_c2e_finish_reasons(meta.req_ids, engine_core_outputs)
         LwdControlDiag.trace_cloud_c2e_rows(
@@ -631,13 +627,13 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self.pending_c2e.append(
             LwdC2eNotify(
                 hidden_num_elements=meta.hidden_num_elements,
+                top_id_ths=meta.top_id_ths,
                 num_accepted_tokens=meta.num_accepted_tokens,
                 req_ids=meta.req_ids,
                 finish_reasons=finish_reasons,
                 down_seqno=meta.down_seqno,
                 token_ids=token_ids,
                 prefix_nonces=self._lwd_c2e_prefix_nonces(meta.req_ids, nonce_snapshot),
-                aux_num_elements=meta.aux_num_elements,
             )
         )
 
@@ -658,6 +654,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
             self.pending_c2e.append(
                 LwdC2eNotify(
                     hidden_num_elements=0,
+                    top_id_ths=[],
                     num_accepted_tokens=[],
                     req_ids=request_ids,
                     finish_reasons=self._lwd_c2e_finish_reasons(
@@ -670,6 +667,27 @@ class LwdCloudScheduler(LwdBaseScheduler):
                     ),
                 )
             )
+
+    @staticmethod
+    def _lwd_carrier_to_meta(carrier: LwdDownCarrier) -> LwdC2eMeta:
+        packed, request_ids, hidden_numel, seqno = carrier
+        num_requests = len(request_ids)
+        values = packed.tolist()
+        counts = values[-2 * num_requests : -num_requests]
+        segment_lengths = values[-num_requests:]
+        ranks_flat = values[: -2 * num_requests]
+        top_id_ths: list[list[int]] = []
+        offset = 0
+        for segment_length in segment_lengths:
+            top_id_ths.append(ranks_flat[offset : offset + segment_length])
+            offset += segment_length
+        return LwdC2eMeta(
+            hidden_num_elements=hidden_numel,
+            top_id_ths=top_id_ths,
+            num_accepted_tokens=list(counts),
+            req_ids=list(request_ids),
+            down_seqno=seqno,
+        )
 
     @staticmethod
     def _lwd_c2e_finish_reasons(
