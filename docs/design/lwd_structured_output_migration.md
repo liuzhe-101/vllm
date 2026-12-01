@@ -11,7 +11,7 @@
 - 约束必须随请求**上 wire** (边侧准入后传云);
 - 边侧同样编译一份文法, 仅用于 picker 过滤 (§5), 不产 bitmask.
 
-数据面零改动: bitmask 只影响云侧采样结果, 秩编码/回放链路 (`LwdC2eMeta`, `top_id_ths`) 不感知约束存在.
+数据面零改动: bitmask 只影响云侧采样结果, 秩编码/回放链路 (DOWN 帧的 ranks aux 段, 边侧回放) 不感知约束存在.
 
 ## 2. 端到端时序
 
@@ -99,7 +99,7 @@ self.structured_output_manager.grammar_init(request)
 ## 4. 已具备、零改动
 
 - 批型 `LwdBatchType / LwdEmbedBatch / LwdUnembedBatch` (`v1/core/sched/output.py`).
-- rank-replay 数据面: `LwdC2eMeta` 组包、`top_id_ths` 切分、边侧回放 (`lwd_cloud_scheduler.py` / `lwd_edge_scheduler.py`).
+- rank-replay 数据面: DOWN 帧 aux 段组包、边侧回放 (`lwd_cloud_model_runner.py` / `lwd_edge_execution.py`).
 - 云 bitmask 链路: `get_grammar_bitmask` (engine/core.py) → `apply_grammar_bitmask` (gpu_model_runner.py ~L4596) → `_sample`; 云引擎 step 走 `super()` 自动继承.
 - `RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR` 状态机与 native promote.
 - 多 DP 台账 `LwdCloudDpAccount`、executor 代理 — 不触碰.

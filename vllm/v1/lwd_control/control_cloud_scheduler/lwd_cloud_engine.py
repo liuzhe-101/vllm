@@ -84,7 +84,7 @@ def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None
     if isinstance(message, LwdC2eNotify):
         lwd_logger.debug(
             "[LWD][cloud] c2e sent to edge %s seqno=%d reqs=%d hidden_numel=%d "
-            "req_ids=%s accepted=%s finish=%s nonces=%s top_tree_lens=%s "
+            "req_ids=%s accepted=%s finish=%s nonces=%s aux_numel=%d "
             "token_lens=%s",
             peer,
             message.down_seqno,
@@ -94,7 +94,7 @@ def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None
             message.num_accepted_tokens,
             message.finish_reasons,
             message.prefix_nonces,
-            [len(top) for top in message.top_id_ths],
+            message.aux_num_elements,
             [len(tokens) for tokens in message.token_ids],
         )
     else:
@@ -534,7 +534,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     peer,
                     LwdC2eNotify(
                         hidden_num_elements=0,
-                        top_id_ths=[[]],
                         num_accepted_tokens=[0],
                         req_ids=[msg.request_id],
                         finish_reasons=[int(FinishReason.ERROR)],

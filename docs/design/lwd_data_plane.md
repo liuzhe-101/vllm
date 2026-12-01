@@ -72,7 +72,7 @@ TODO(lwd): give each DP connection its own communication domain, built from rend
 | Channel | Direction | Payload | seqno source |
 | --- | --- | --- | --- |
 | UP | edge → cloud | prompt embeddings of one prefill batch, plus an optional mrope-positions aux frame | edge scheduler batch |
-| DOWN | cloud → edge | c2e packet of one cloud step: final hidden states, top-k and accepted counts | cloud worker step |
+| DOWN | cloud → edge | hidden states of one cloud step plus the int32 meta aux segment `[flat token ranks \| per-request seg lens]`; the `LwdC2eNotify` on the control plane only confirms scheduler-side facts (committed counts, finish, nonces) and announces the frame sizes | cloud worker step |
 
 HCCL P2P has no tags: ops on one communicator pair up in posting order. `LwdDataPlane` therefore keeps one `LwdTransferQueue` per `(channel, op)` and posts a request to HCCL only once all lower seqnos have been posted; out-of-order submissions are held. A seqno skipped on both sides (an aborted request) is stepped over so that one abort does not block the channel. The receiver allocates an exact-size buffer from the size announced on the control plane, since HCCL P2P needs matching sizes on both ends.
 

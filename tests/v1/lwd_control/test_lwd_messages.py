@@ -164,10 +164,10 @@ def test_prefix_messages_round_trip() -> None:
         LwdRefillNotify("r1", 16, 32, prefix_nonce=7),
         LwdC2eNotify(
             hidden_num_elements=0,
-            top_id_ths=[[]],
             num_accepted_tokens=[1],
             req_ids=["r1"],
             prefix_nonces=[7],
+            aux_num_elements=6,
         ),
     ):
         assert lwd_decode_cloud_to_edge(lwd_encode_message(message)) == message

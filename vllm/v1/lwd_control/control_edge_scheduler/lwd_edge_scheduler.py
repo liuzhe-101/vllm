@@ -1156,7 +1156,9 @@ def lwd_build_unembed_batch(
     dp_idx: LwdConnectionId, notify: LwdC2eNotify
 ) -> SchedulerOutput:
     """Assemble the UNEMBED batch: cloud results bypass native scheduling;
-    use make_empty as the skeleton and attach LwdUnembedBatch of dp_idx."""
+    use make_empty as the skeleton and attach LwdUnembedBatch of dp_idx.
+    The per-token ranks stay on the data plane: the worker reads them from
+    the DOWN frame's aux segment sized by notify.aux_num_elements."""
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.num_scheduled_tokens = dict(
         zip(notify.req_ids, notify.num_accepted_tokens)
@@ -1170,7 +1172,7 @@ def lwd_build_unembed_batch(
             num_accept_tokens=list(notify.num_accepted_tokens),
             recv_num_elements=notify.hidden_num_elements,
             out_token_idxs=[],
-            top_id_ths=list(notify.top_id_ths),
+            aux_num_elements=notify.aux_num_elements,
             token_ids=[list(t) for t in notify.token_ids],
             connection_id=dp_idx,
         ),
