@@ -11,7 +11,6 @@ stay unchanged.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from enum import Enum, auto
 from typing import Any
@@ -58,13 +57,7 @@ class LwdBaseScheduler(AsyncScheduler):
         edge/cloud subclasses implement only one-step role scheduling. The
         throttle hint is not consumed -- each role's dispatch gate decides
         on its own (on par with mm)."""
-        # Duration for the stall-step decomposition probe (read by
-        # LwdCloudEngineCore._lwd_trace_stall in the same step).
-        started = time.monotonic()
-        try:
-            return self._lwd_schedule_step()
-        finally:
-            self._lwd_sched_dur_s = time.monotonic() - started
+        return self._lwd_schedule_step()
 
     def _lwd_schedule_step(self) -> SchedulerOutput:
         """One role-specific scheduling step; edge/cloud subclasses own it."""
