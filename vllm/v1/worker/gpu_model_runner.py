@@ -56,7 +56,6 @@ from vllm.forward_context import (
     set_forward_context,
 )
 from vllm.logger import init_logger
-from vllm.lwd_logger import lwd_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -3923,10 +3922,6 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
-        # [perf] phase probe: the whole execute_model span (preprocess +
-        # forward + logits); the scheduled token count separates prefill
-        # and decode steps.
-        _t_exec = time.monotonic()
 
         # If ngram_gpu is used, we need to copy the scheduler_output to avoid
         # the modification has influence on the scheduler_output in engine core process.
@@ -4263,13 +4258,6 @@ class GPUModelRunner(
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
 
-        lwd_logger.info(
-            "[perf] forward ts=%.3f dur=%.2fms tokens=%d reqs=%d",
-            time.monotonic(),
-            (time.monotonic() - _t_exec) * 1000,
-            scheduler_output.total_num_scheduled_tokens,
-            len(self.input_batch.req_ids),
-        )
         return None
 
     def _input_fits_in_drafter(
@@ -4302,7 +4290,6 @@ class GPUModelRunner(
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Unpack ephemeral state.
-        _t_sample = time.monotonic()
         (
             scheduler_output,
             logits,
@@ -4517,14 +4504,6 @@ class GPUModelRunner(
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
             )
-
-        # [perf] phase probe: the whole sample_tokens span (sampler + spec
-        # draft + bookkeeping), with the completion timestamp for pairing.
-        lwd_logger.info(
-            "[perf] sample ts=%.3f dur=%.2fms",
-            time.monotonic(),
-            (time.monotonic() - _t_sample) * 1000,
-        )
 
         if not self.use_async_scheduling:
             return output
