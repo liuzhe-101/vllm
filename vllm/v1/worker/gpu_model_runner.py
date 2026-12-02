@@ -57,6 +57,7 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
+from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -4290,6 +4291,7 @@ class GPUModelRunner(
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Unpack ephemeral state.
+        _t_sample = time.monotonic()
         (
             scheduler_output,
             logits,
@@ -4504,6 +4506,17 @@ class GPUModelRunner(
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
             )
+
+        # [perf] temporary phase probe: the whole sample_tokens span (sampler
+        # + spec draft + bookkeeping) with the completion timestamp for
+        # cross-process pairing. The LWD cloud worker logs its own
+        # cloud-step line with the same ts semantics; remove after the
+        # phase attribution lands.
+        lwd_logger.info(
+            "[perf] sample ts=%.3f dur=%.2fms",
+            time.monotonic(),
+            (time.monotonic() - _t_sample) * 1000,
+        )
 
         if not self.use_async_scheduling:
             return output

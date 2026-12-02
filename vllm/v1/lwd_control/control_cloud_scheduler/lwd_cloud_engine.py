@@ -810,14 +810,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         _t_native = time.monotonic()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
-        _t_post = time.monotonic()
+        # [perf] temporary probe (LWD cloud shell): drain / native (the
+        # inner [perf] step line from core.py carries schedule / wait_exec /
+        # update) / publish. Remove after the phase attribution lands.
         lwd_logger.info(
-            "[Lwd][perf] engine-step drain=%.2f native=%.2f publish=%.2f "
+            "[perf] lwd-step ts=%.3f drain=%.2f native=%.2f publish=%.2f "
             "total=%.2fms",
+            _t_drain,
             (_t_sched - _t_drain) * 1000,
             (_t_native - _t_sched) * 1000,
-            (_t_post - _t_native) * 1000,
-            (_t_post - _t_drain) * 1000,
+            (time.monotonic() - _t_native) * 1000,
+            (time.monotonic() - _t_drain) * 1000,
         )
         return engine_core_outputs, model_executed
 
@@ -832,14 +835,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         _t_native = time.monotonic()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
-        _t_post = time.monotonic()
         lwd_logger.info(
-            "[Lwd][perf] engine-step drain=%.2f native=%.2f publish=%.2f "
+            "[perf] lwd-step ts=%.3f drain=%.2f native=%.2f publish=%.2f "
             "total=%.2fms",
+            _t_drain,
             (_t_sched - _t_drain) * 1000,
             (_t_native - _t_sched) * 1000,
-            (_t_post - _t_native) * 1000,
-            (_t_post - _t_drain) * 1000,
+            (time.monotonic() - _t_native) * 1000,
+            (time.monotonic() - _t_drain) * 1000,
         )
         return engine_core_outputs, model_executed
 
