@@ -3922,6 +3922,12 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        # [perf] temporary phase probe: the whole execute_model span
+        # (preprocess + forward + logits); the scheduled token count
+        # distinguishes prefill and decode steps. Paired with the engine
+        # [perf] step line and the [perf] sample line; remove after the
+        # phase attribution lands.
+        _t_exec = time.monotonic()
 
         # If ngram_gpu is used, we need to copy the scheduler_output to avoid
         # the modification has influence on the scheduler_output in engine core process.
@@ -4258,6 +4264,13 @@ class GPUModelRunner(
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
 
+        lwd_logger.info(
+            "[perf] forward ts=%.3f dur=%.2fms tokens=%d reqs=%d",
+            time.monotonic(),
+            (time.monotonic() - _t_exec) * 1000,
+            scheduler_output.total_num_scheduled_tokens,
+            len(self.input_batch.req_ids),
+        )
         return None
 
     def _input_fits_in_drafter(
