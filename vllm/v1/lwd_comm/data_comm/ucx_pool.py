@@ -43,7 +43,6 @@ file; see the design analysis):
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import queue
 from typing import Any
@@ -105,7 +104,6 @@ class LwdUcxBlockPool:
             LwdUcxBlock(i, block_bytes) for i in range(n_blocks)
         ]
         self._free: queue.Queue[LwdUcxBlock] = queue.Queue()
-        self._waiters: list[queue.SimpleQueue] = []
 
     def __len__(self) -> int:
         return len(self.blocks)
@@ -129,19 +127,6 @@ class LwdUcxBlockPool:
         """Return a block: the shared entry point for send-completion
         callbacks, failure paths and link-change fallback."""
         self._free.put(blk)
-        for waiter in self._waiters:
-            waiter.put(True)
-
-    def register_waiter(self) -> queue.SimpleQueue:
-        """Register a one-shot wake queue; release() puts one item per freed
-        block. Deregister by draining and dropping the reference."""
-        waiter: queue.SimpleQueue = queue.SimpleQueue()
-        self._waiters.append(waiter)
-        return waiter
-
-    def deregister_waiter(self, waiter: queue.SimpleQueue) -> None:
-        with contextlib.suppress(ValueError):
-            self._waiters.remove(waiter)
 
     def reset(self) -> None:
         """Link-change reset: refill the free pool with all blocks (the blocks
@@ -149,5 +134,3 @@ class LwdUcxBlockPool:
         self._free = queue.Queue()
         for blk in self.blocks:
             self._free.put(blk)
-        for waiter in self._waiters:
-            waiter.put(True)
