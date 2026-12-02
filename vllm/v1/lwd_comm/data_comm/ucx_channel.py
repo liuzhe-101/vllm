@@ -742,8 +742,7 @@ class LwdUcxChannel:
         the block through release_staging and wakes this wait; that
         callback runs on the library IO thread while this call may run on
         any thread, typically the assembly layer send thread. Raises once
-        the channel shuts down. The block .buf/.addr mean the same as on
-        a receive block (the rcache registers it on the first send).
+        the channel shuts down.
         """
         if not self._pool_staging:
             raise RuntimeError(f"acquire_staging on non-staging channel {self._name}")
@@ -753,6 +752,24 @@ class LwdUcxChannel:
                 return blk
             if self._stopped:
                 raise RuntimeError(f"staging wait aborted (shutdown) on {self._name}")
+
+    def try_acquire_staging(self) -> LwdUcxBlock | None:
+        """Non-blocking acquire_staging: one free block or None.
+
+        Callers that cannot afford to sleep (the send thread re-queues its
+        task when the pool is empty) use this and wait on
+        register_staging_waiter instead. The pool itself never blocks here.
+        """
+        if not self._pool_staging:
+            raise RuntimeError(f"try_acquire_staging on non-staging channel {self._name}")
+        return self._pool.get(timeout=0)
+
+    def register_staging_waiter(self) -> Any:
+        """One-shot wake queue fed by release_staging/reset (see the pool)."""
+        return self._pool.register_waiter()
+
+    def deregister_staging_waiter(self, waiter: Any) -> None:
+        self._pool.deregister_waiter(waiter)
 
     def release_staging(self, blk: LwdUcxBlock) -> None:
         """Return a staging block (called from the send completion
