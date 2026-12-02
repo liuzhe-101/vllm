@@ -1104,10 +1104,14 @@ class WorkerProc:
             if isinstance(output, AsyncModelRunnerOutput)
             else output
         )
+        ready_events = getattr(inner, "lwd_meta_ready_events", None)
+        if ready_events is not None:
+            delattr(inner, "lwd_meta_ready_events")
         carriers = getattr(inner, "lwd_down_carriers", None)
         if carriers:
             inner.lwd_down_carriers = [
-                self._lwd_harvest_connection_carrier(carrier) for carrier in carriers
+                self._lwd_harvest_connection_carrier(carrier, ready_events)
+                for carrier in carriers
             ]
 
         if isinstance(output, AsyncModelRunnerOutput):
@@ -1136,25 +1140,44 @@ class WorkerProc:
         if (response_mq := self.worker_response_mq) is not None:
             response_mq.enqueue(result)
 
-    def _lwd_harvest_connection_carrier(self, carrier: Any) -> tuple:
-        """Harvest one multi-connection DOWN carrier.
+    def _lwd_harvest_connection_carrier(self, carrier: Any, ready_events: Any) -> tuple:
+        """Harvest one multi-connection DOWN carrier behind its ready event.
 
-        Device-side input is (pinned buf, copy_done event, n_meta, req_ids,
-        hidden_numel, seqno, connection): the worker staged the meta D2H on
-        the compute stream at payload-build time (ranks) and wrote the host
-        segment lengths straight into the pinned buffer, so this only waits
-        on the staged event (the device-drain gate the response already has
-        to observe) and slices the ready buffer — no side stream, no
-        post-drain copy, no host fill.
+        Device-side input is (meta_dev, seg_lens_host, req_ids, hidden_numel,
+        seqno, connection); the returned host carrier keeps the connection
+        tag with the pinned [meta|seg_lens] buffer. Each connection owns its
+        pinned buffer so same-step carriers stay valid until the scheduler
+        consumes them.
         """
-        if len(carrier) != 7:
+        if len(carrier) != 6:
             # Already host-side; nothing to harvest.
             return carrier
-        buf, copy_done, n_meta, req_ids, hidden_numel, seqno, connection = carrier
-        if copy_done is None:
-            raise RuntimeError("LWD DOWN carrier is missing its staged copy event")
+        meta_dev, seg_lens_host, req_ids, hidden_numel, seqno, connection = carrier
+        ready_event = ready_events.get(connection) if ready_events else None
+        if ready_event is None:
+            raise RuntimeError("LWD DOWN carrier is missing its ready event")
+        stream = getattr(self, "_lwd_harvest_stream", None)
+        if stream is None:
+            stream = self._lwd_harvest_stream = torch.npu.Stream()
+        n_dev = meta_dev.numel()
+        n_seg = len(seg_lens_host) if seg_lens_host is not None else 0
+        n_meta = n_dev + n_seg
+        buffers: dict[Any, Any] = getattr(self, "_lwd_harvest_pinned_by_connection", {})
+        self._lwd_harvest_pinned_by_connection = buffers
+        buf = buffers.get(connection)
+        if buf is None or buf.numel() < n_meta:
+            buf = buffers[connection] = torch.empty(
+                max(n_meta, 4096), dtype=torch.int32, pin_memory=True
+            )
         started = time.monotonic()
-        copy_done.synchronize()
+        with torch.npu.stream(stream):
+            stream.wait_event(ready_event)
+            buf[:n_dev].copy_(meta_dev, non_blocking=True)
+            done = torch.npu.Event()
+            done.record()
+        done.synchronize()
+        if n_seg:
+            buf.numpy()[n_dev:n_meta] = seg_lens_host
         lwd_logger.info(
             "[Lwd][perf] meta-harvest connection=%s dur=%.2fms ts=%.3f",
             connection,
