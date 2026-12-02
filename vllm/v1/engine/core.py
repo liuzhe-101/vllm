@@ -687,25 +687,19 @@ class EngineCore:
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
-        # #region debug-point D:sync-step
         # [perf] temporary phase probe: schedule / wait_exec (forward+sample
         # future wait) / update per step, with the step-start timestamp for
         # inter-process pairing. Same format on the centralized and LWD
         # deployments; remove after the phase attribution lands.
-        _t_end = time.monotonic()
         lwd_logger.info(
             "[perf] step ts=%.3f schedule=%.2f wait_exec=%.2f update=%.2f "
-            "total=%.2fms queue_delay=0.00 req_ids=%s tokens=%d "
-            "session=ucx-itl-degradation run=pre-fix h=D loc=engine-core-step",
+            "total=%.2fms",
             _t0,
             (_t1 - _t0) * 1000,
             (_t2 - _t1) * 1000,
-            (_t_end - _t2) * 1000,
-            (_t_end - _t0) * 1000,
-            ",".join(scheduler_output.num_scheduled_tokens),
-            scheduler_output.total_num_scheduled_tokens,
+            (time.monotonic() - _t2) * 1000,
+            (time.monotonic() - _t0) * 1000,
         )
-        # #endregion
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def post_step(self, model_executed: bool) -> None:
@@ -744,11 +738,7 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
-            # #region debug-point D:dispatch-schedule
-            _t_schedule = time.monotonic()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            _dispatch_schedule_ms = (time.monotonic() - _t_schedule) * 1000
-            # #endregion
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -776,17 +766,7 @@ class EngineCore:
 
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
-                # #region debug-point D:batch-enqueue
-                batch_queue.appendleft(
-                    (
-                        future,
-                        scheduler_output,
-                        exec_future,
-                        _dispatch_schedule_ms,
-                        time.monotonic(),
-                    )
-                )
-                # #endregion
+                batch_queue.appendleft((future, scheduler_output, exec_future))
                 if len(batch_queue) < self.batch_queue_size and (
                     model_executed or self.scheduler.has_requests()
                 ):
@@ -802,15 +782,7 @@ class EngineCore:
 
         # Block until the next result is available.
         _t_pop = time.monotonic()
-        # #region debug-point D:batch-pop
-        (
-            future,
-            scheduler_output,
-            exec_model_fut,
-            _queued_schedule_ms,
-            _queued_at,
-        ) = batch_queue.pop()
-        # #endregion
+        future, scheduler_output, exec_model_fut = batch_queue.pop()
         _t_result = time.monotonic()
         with (
             self.capture_iteration_details(scheduler_output) as iteration_details,
@@ -832,24 +804,19 @@ class EngineCore:
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
-        # #region debug-point D:batch-step
-        # [perf] batch-queue probe: schedule is captured at dispatch;
-        # queue_delay is enqueue->pop and wait_exec is the result() wait.
-        _t_end = time.monotonic()
+        # [perf] temporary phase probe, batch-queue path: wait_exec = the
+        # result() wait itself (schedule ran in a previous iteration; the
+        # pop->result span is folded into wait_exec). Same [perf] step
+        # format as the sync path; remove after the attribution lands.
         lwd_logger.info(
             "[perf] step ts=%.3f schedule=%.2f wait_exec=%.2f update=%.2f "
-            "total=%.2fms queue_delay=%.2f req_ids=%s tokens=%d "
-            "session=ucx-itl-degradation run=pre-fix h=D loc=engine-core-batch-step",
+            "total=%.2fms",
             _t_pop,
-            _queued_schedule_ms,
+            0.0,
             (_t_update - _t_result) * 1000,
-            (_t_end - _t_update) * 1000,
-            (_t_end - _t_pop) * 1000,
-            (_t_pop - _queued_at) * 1000,
-            ",".join(scheduler_output.num_scheduled_tokens),
-            scheduler_output.total_num_scheduled_tokens,
+            (time.monotonic() - _t_update) * 1000,
+            (time.monotonic() - _t_pop) * 1000,
         )
-        # #endregion
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -872,17 +839,7 @@ class EngineCore:
                 deferred_scheduler_output
             )
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            # #region debug-point D:deferred-enqueue
-            batch_queue.appendleft(
-                (
-                    future,
-                    deferred_scheduler_output,
-                    exec_future,
-                    _dispatch_schedule_ms,
-                    time.monotonic(),
-                )
-            )
-            # #endregion
+            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed
 
@@ -2215,14 +2172,6 @@ class EngineCoreProc(EngineCore):
                     coord_socket.send_multipart(encoder.encode(outputs))
                     continue
 
-                # #region debug-point D:output-socket-start
-                _t_socket_get = time.monotonic()
-                _socket_req_ids = ",".join(item.request_id for item in outputs.outputs)
-                _socket_accepted = sum(
-                    len(item.new_token_ids) for item in outputs.outputs
-                )
-                # #endregion
-
                 # Reclaim buffers that zmq is finished with.
                 while pending and pending[-1][0].done:
                     reclaimed = pending.pop()[1]
@@ -2230,13 +2179,7 @@ class EngineCoreProc(EngineCore):
                         reuse_buffers.append(reclaimed)
 
                 buffer = reuse_buffers.pop() if reuse_buffers else bytearray()
-                # #region debug-point D:output-socket-encode
-                _t_encode_start = time.monotonic()
-                # #endregion
                 buffers = encoder.encode_into(outputs, buffer)
-                # #region debug-point D:output-socket-encoded
-                _t_encoded = time.monotonic()
-                # #endregion
                 tracker = self._send_msg_tracking_payload(
                     sockets[client_index], buffers
                 )
@@ -2245,25 +2188,6 @@ class EngineCoreProc(EngineCore):
                 elif len(reuse_buffers) < max_reuse_bufs:
                     # Limit the number of buffers to reuse.
                     reuse_buffers.append(buffer)
-                # #region debug-point D:output-socket-submit
-                if _socket_req_ids:
-                    _t_socket_sent = time.monotonic()
-                    lwd_logger.info(
-                        "[Lwd][perf][DEBUG] output-socket ts=%.3f req_ids=%s "
-                        "accepted=%d core_to_socket=%.2f socket_prep=%.2f "
-                        "encode=%.2f send_submit=%.2f total=%.2fms "
-                        "session=ucx-itl-degradation run=pre-fix h=D "
-                        "loc=engine-output-socket",
-                        _t_socket_sent,
-                        _socket_req_ids,
-                        _socket_accepted,
-                        (_t_socket_get - outputs.timestamp) * 1000,
-                        (_t_encode_start - _t_socket_get) * 1000,
-                        (_t_encoded - _t_encode_start) * 1000,
-                        (_t_socket_sent - _t_encoded) * 1000,
-                        (_t_socket_sent - outputs.timestamp) * 1000,
-                    )
-                # #endregion
 
     def _handle_mm_cache_miss(
         self, request: EngineCoreRequest, err: MultiModalCacheMissError
