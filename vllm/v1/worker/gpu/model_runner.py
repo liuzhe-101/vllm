@@ -43,6 +43,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
@@ -1761,6 +1762,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        # #region debug-point A:v2-execute-start
+        _debug_v2_exec_start = time.monotonic()
+        _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
+        _debug_v2_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
+        self._debug_v2_seqno = _debug_v2_seqno
+        # #endregion
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -2030,6 +2037,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
+        # #region debug-point A:v2-forward-start
+        _debug_v2_forward_start = time.monotonic()
+        # #endregion
         self.step_timing.forward_start()
 
         # Run model.
@@ -2082,6 +2092,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        # #region debug-point A:v2-forward-done
+        _debug_v2_forward_done = time.monotonic()
+        # #endregion
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2119,6 +2132,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
         )
+        # #region debug-point A:v2-forward-summary
+        if not dummy_run and not is_profile:
+            _debug_v2_end = time.monotonic()
+            lwd_logger.info(
+                "[Lwd][perf][DEBUG] v2-forward start_ts=%.3f end_ts=%.3f "
+                "seqno=%d req_ids=%s tokens=%d new_reqs=%d has_prefill=%d "
+                "cg_mode=%s prepare=%.2f forward_host=%.2f post=%.2f "
+                "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+                "loc=v2-generic-forward",
+                _debug_v2_exec_start,
+                _debug_v2_end,
+                _debug_v2_seqno,
+                ",".join(scheduler_output.num_scheduled_tokens),
+                scheduler_output.total_num_scheduled_tokens,
+                len(scheduler_output.scheduled_new_reqs),
+                int(batch_req_state.has_prefill) if batch_req_state is not None else 0,
+                batch_desc.cg_mode,
+                (_debug_v2_forward_start - _debug_v2_exec_start) * 1000,
+                (_debug_v2_forward_done - _debug_v2_forward_start) * 1000,
+                (_debug_v2_end - _debug_v2_forward_done) * 1000,
+                (_debug_v2_end - _debug_v2_exec_start) * 1000,
+            )
+        # #endregion
 
         if not self.is_last_pp_rank:
             # Non-last PP rank: return IntermediateTensors for sending.
@@ -2137,6 +2173,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
+
+        # #region debug-point A:v2-sample-start
+        _debug_v2_sample_start = time.monotonic()
+        _debug_v2_draft_ms = 0.0
+        # #endregion
 
         input_batch = self.execute_model_state.input_batch
         attn_metadata = self.execute_model_state.attn_metadata
@@ -2180,9 +2221,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        # #region debug-point A:v2-sampler-start
+        _debug_v2_sampler_start = time.monotonic()
+        # #endregion
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        # #region debug-point A:v2-sampler-done
+        _debug_v2_sampler_done = time.monotonic()
+        # #endregion
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2287,6 +2334,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            # #region debug-point A:v2-draft-start
+            _debug_v2_draft_start = time.monotonic()
+            # #endregion
             with use_workspace_lane(self._draft_workspace_lane):
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2304,6 +2354,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            # #region debug-point A:v2-draft-done
+            _debug_v2_draft_ms = (time.monotonic() - _debug_v2_draft_start) * 1000
+            # #endregion
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
@@ -2327,6 +2380,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+
+        # #region debug-point A:v2-sample-summary
+        _debug_v2_sample_end = time.monotonic()
+        _debug_v2_pre_sample_ms = (
+            _debug_v2_sampler_start - _debug_v2_sample_start
+        ) * 1000
+        _debug_v2_sample_core_ms = (
+            _debug_v2_sampler_done - _debug_v2_sampler_start
+        ) * 1000
+        _debug_v2_sample_total_ms = (
+            _debug_v2_sample_end - _debug_v2_sample_start
+        ) * 1000
+        _debug_v2_sample_other_ms = (
+            _debug_v2_sample_total_ms
+            - _debug_v2_pre_sample_ms
+            - _debug_v2_sample_core_ms
+            - _debug_v2_draft_ms
+        )
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] v2-sample ts=%.3f seqno=%d req_ids=%s "
+            "tokens=%d pre_sample=%.2f sample=%.2f draft=%.2f other=%.2f "
+            "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+            "loc=v2-generic-sample",
+            _debug_v2_sample_end,
+            getattr(self, "_debug_v2_seqno", -1),
+            ",".join(input_batch.req_ids),
+            input_batch.num_tokens,
+            _debug_v2_pre_sample_ms,
+            _debug_v2_sample_core_ms,
+            _debug_v2_draft_ms,
+            _debug_v2_sample_other_ms,
+            _debug_v2_sample_total_ms,
+        )
+        # #endregion
 
         return async_output
 
