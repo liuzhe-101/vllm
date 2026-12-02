@@ -35,7 +35,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
-from vllm.lwd_logger import lwd_logger
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
     engine_receiver_cache_from_config,
@@ -665,9 +664,7 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        _t0 = time.monotonic()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-        _t1 = time.monotonic()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -677,7 +674,6 @@ class EngineCore:
             model_output = future.result()
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
-        _t2 = time.monotonic()
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -687,19 +683,6 @@ class EngineCore:
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
-        # [perf] temporary phase probe: schedule / wait_exec (forward+sample
-        # future wait) / update per step, with the step-start timestamp for
-        # inter-process pairing. Same format on the centralized and LWD
-        # deployments; remove after the phase attribution lands.
-        lwd_logger.info(
-            "[perf] step ts=%.3f schedule=%.2f wait_exec=%.2f update=%.2f "
-            "total=%.2fms",
-            _t0,
-            (_t1 - _t0) * 1000,
-            (_t2 - _t1) * 1000,
-            (time.monotonic() - _t2) * 1000,
-            (time.monotonic() - _t0) * 1000,
-        )
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def post_step(self, model_executed: bool) -> None:
@@ -781,9 +764,7 @@ class EngineCore:
             return None, False
 
         # Block until the next result is available.
-        _t_pop = time.monotonic()
         future, scheduler_output, exec_model_fut = batch_queue.pop()
-        _t_result = time.monotonic()
         with (
             self.capture_iteration_details(scheduler_output) as iteration_details,
             self.log_error_detail(scheduler_output),
@@ -794,7 +775,6 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
-        _t_update = time.monotonic()
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -804,19 +784,6 @@ class EngineCore:
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
-        # [perf] temporary phase probe, batch-queue path: wait_exec = the
-        # result() wait itself (schedule ran in a previous iteration; the
-        # pop->result span is folded into wait_exec). Same [perf] step
-        # format as the sync path; remove after the attribution lands.
-        lwd_logger.info(
-            "[perf] step ts=%.3f schedule=%.2f wait_exec=%.2f update=%.2f "
-            "total=%.2fms",
-            _t_pop,
-            0.0,
-            (_t_update - _t_result) * 1000,
-            (time.monotonic() - _t_update) * 1000,
-            (time.monotonic() - _t_pop) * 1000,
-        )
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is

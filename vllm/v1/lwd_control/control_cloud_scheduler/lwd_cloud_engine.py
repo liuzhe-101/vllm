@@ -803,47 +803,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         """Drain the early-recv watermark at the head of the step (done
         MQ -> gate readiness predicate); the rest is native."""
         self._lwd_poll_coordination()
-        _t_drain = time.monotonic()
         self._lwd_drain_irecv_completions()
-        _t_sched = time.monotonic()
         engine_core_outputs, model_executed = super().step_with_batch_queue()
-        _t_native = time.monotonic()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
-        # [perf] temporary probe (LWD cloud shell): drain / native (the
-        # inner [perf] step line from core.py carries schedule / wait_exec /
-        # update) / publish. Remove after the phase attribution lands.
-        lwd_logger.info(
-            "[perf] lwd-step ts=%.3f drain=%.2f native=%.2f publish=%.2f "
-            "total=%.2fms",
-            _t_drain,
-            (_t_sched - _t_drain) * 1000,
-            (_t_native - _t_sched) * 1000,
-            (time.monotonic() - _t_native) * 1000,
-            (time.monotonic() - _t_drain) * 1000,
-        )
         return engine_core_outputs, model_executed
 
     def step(self):
         """Same for the synchronous step path: drain the watermark at
         the head of the step, the rest is native."""
         self._lwd_poll_coordination()
-        _t_drain = time.monotonic()
         self._lwd_drain_irecv_completions()
-        _t_sched = time.monotonic()
         engine_core_outputs, model_executed = super().step()
-        _t_native = time.monotonic()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
-        lwd_logger.info(
-            "[perf] lwd-step ts=%.3f drain=%.2f native=%.2f publish=%.2f "
-            "total=%.2fms",
-            _t_drain,
-            (_t_sched - _t_drain) * 1000,
-            (_t_native - _t_sched) * 1000,
-            (time.monotonic() - _t_native) * 1000,
-            (time.monotonic() - _t_drain) * 1000,
-        )
         return engine_core_outputs, model_executed
 
     def _lwd_publish_finished_usage(self, engine_core_outputs: Any) -> None:
@@ -1036,7 +1009,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def post_step(self, model_executed: bool) -> None:
         """Flush pending c2e to the edge at the end of the step (the
         scheduler only queues them; both native step paths reach this hook)."""
-        _t0 = time.monotonic()
         self._lwd_log_cloud_concurrency()
         if self.scheduler.pending_c2e:
             finished_ids: list[str] = []
@@ -1069,9 +1041,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self.scheduler.pending_c2e.clear()
             for request_id in finished_ids:
                 self._lwd_ledger.clear_retired(request_id)
-        lwd_logger.info(
-            "[Lwd][perf] post-step c2e=%.2fms", (time.monotonic() - _t0) * 1000
-        )
         super().post_step(model_executed)
 
 
