@@ -2081,15 +2081,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_start()
 
         # #region debug-point A:v2-dev-forward-events
-        # Device-side step timer: ev0/ev1 bracket the forward submission. The
-        # Ascend consumer pairs them with the postprocess ev2 and reads
-        # elapsed only after query() reports completion, so no extra blocking
-        # is introduced. Under step pipelining the next execute_model can
-        # replace this pair before its postprocess runs; that step's span is
-        # simply lost instead of pairing stale events.
+        # Keep the pair in ExecuteModelState so pipelined execute_model calls
+        # cannot pair one step's forward with another step's postprocess.
         if not dummy_run and not is_profile:
-            self._debug_v2_dev_ev0 = torch.cuda.Event()
-            self._debug_v2_dev_ev0.record()
+            _debug_v2_dev_ev0 = torch.cuda.Event()
+            _debug_v2_dev_ev0.record()
+        else:
+            _debug_v2_dev_ev0 = None
         # #endregion
 
         # Run model.
@@ -2146,11 +2144,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         _debug_v2_forward_done = time.monotonic()
         # #endregion
         # #region debug-point A:v2-dev-forward-events
-        if not dummy_run and not is_profile:
+        if _debug_v2_dev_ev0 is not None:
             dev_ev1 = torch.cuda.Event()
             dev_ev1.record()
-            self._debug_v2_dev_pair = (self._debug_v2_dev_ev0, dev_ev1)
-            self._debug_v2_dev_ev0 = None
+            _debug_v2_dev_pair = (
+                _debug_v2_dev_ev0,
+                dev_ev1,
+                _debug_v2_seqno,
+                num_toks,
+                int(batch_req_state.has_prefill) if batch_req_state is not None else 0,
+            )
+        else:
+            _debug_v2_dev_pair = None
         # #endregion
 
         if self.is_last_pp_rank:
@@ -2188,6 +2193,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            debug_forward_events=_debug_v2_dev_pair,
         )
         # #region debug-point A:v2-forward-summary
         if not dummy_run and not is_profile:
@@ -2280,6 +2286,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        self._debug_v2_active_forward_events = (
+            self.execute_model_state.debug_forward_events
+        )
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2645,6 +2654,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    debug_forward_events: tuple[Any, Any, int, int, int] | None = None
 
 
 class BatchReqState(NamedTuple):
