@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from collections.abc import Callable
 from typing import NamedTuple, Protocol
 
@@ -8,6 +9,7 @@ import numpy as np
 import torch
 
 from vllm.config.lwd import LwdConnectionId
+from vllm.lwd_logger import lwd_logger
 
 
 class LwdCloudBatchView(NamedTuple):
@@ -114,18 +116,53 @@ class LwdCloudInputAssembler:
         input_ids: torch.Tensor | None = None,
     ) -> None:
         del input_ids
+        # #region debug-point A:lwd-stage-window
+        # decode-only steps still pay the per-request zero_() loop below; the
+        # plan/transfer spans stay near zero then. zeroed counts host launches.
+        _debug_t0 = time.monotonic()
+        _debug_zeroed = 0
+        # #endregion
         for req_state_idx in view.idx_mapping_np:
             if req_state_idx >= 0:
                 next_prompt_embeds[int(req_state_idx)].zero_()
+                _debug_zeroed += 1
+        # #region debug-point A:lwd-stage-window
+        _debug_t_zero = time.monotonic()
+        # #endregion
         grouped: dict[LwdConnectionId, list[LwdPromptWindow]] = {}
         for window in self._prompt_plan(view):
             connection = self._request_connection(window.req_id)
             grouped.setdefault(connection, []).append(window)
+        # #region debug-point A:lwd-stage-window
+        _debug_t_plan = time.monotonic()
+        _debug_windows = sum(len(plan) for plan in grouped.values())
+        _debug_plan_rows = sum(
+            window.rows for plan in grouped.values() for window in plan
+        )
+        # #endregion
         for connection in sorted(grouped):
             plan = grouped[connection]
             staged = self._harvest_window(plan, next_prompt_embeds, view, connection)
             self._broadcast_lookahead(plan, next_prompt_embeds, view, connection)
             self._inject_window(staged, view, inputs_embeds)
+        # #region debug-point A:lwd-stage-window
+        _debug_t_transfer = time.monotonic()
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] lwd-stage-window ts=%.3f zeroed=%d windows=%d "
+            "plan_rows=%d connections=%d zero=%.2f plan=%.2f transfer=%.2f "
+            "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
+            "loc=lwd-stage-window",
+            _debug_t_transfer,
+            _debug_zeroed,
+            _debug_windows,
+            _debug_plan_rows,
+            len(grouped),
+            (_debug_t_zero - _debug_t0) * 1000,
+            (_debug_t_plan - _debug_t_zero) * 1000,
+            (_debug_t_transfer - _debug_t_plan) * 1000,
+            (_debug_t_transfer - _debug_t0) * 1000,
+        )
+        # #endregion
 
     def _prompt_plan(self, view: LwdCloudBatchView) -> list[LwdPromptWindow]:
         plan: list[LwdPromptWindow] = []

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from typing import Any
 
 import numpy as np
@@ -9,6 +10,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -137,37 +139,22 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         return candidates[0]
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        # #region debug-point A:lwd-update-reqs
+        _debug_t0 = time.monotonic()
+        # #endregion
         super().update_requests(scheduler_output)
+        # #region debug-point A:lwd-update-reqs
+        _debug_t_super = time.monotonic()
+        # #endregion
         req_ids = [req.req_id for req in scheduler_output.scheduled_new_reqs]
         req_ids.extend(scheduler_output.scheduled_cached_reqs.req_ids)
         for req_id in req_ids:
             self._lwd_request_connections[req_id] = self._lwd_request_connection(req_id)
+        # #region debug-point A:lwd-update-reqs
+        _debug_t_conn = time.monotonic()
+        # #endregion
         if self.worker is None:
             return
-        view = LwdCloudBatchView(
-            req_ids=list(scheduler_output.scheduled_cached_reqs.req_ids),
-            idx_mapping_np=np.array(
-                [
-                    self.req_states.req_id_to_index[req_id]
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids
-                ],
-                dtype=np.intp,
-            ),
-            num_scheduled_tokens=np.array(
-                [
-                    scheduler_output.num_scheduled_tokens[req_id]
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids
-                ],
-                dtype=np.int32,
-            ),
-            num_computed_tokens_np=np.array(
-                scheduler_output.scheduled_cached_reqs.num_computed_tokens,
-                dtype=np.int32,
-            ),
-            prefill_len_np=np.array(
-                [
-                    self.req_states.prefill_len.np[
-                        self.req_states.req_id_to_index[req_id]
         view = LwdCloudBatchView(
             req_ids=list(scheduler_output.scheduled_cached_reqs.req_ids),
             idx_mapping_np=np.array(
@@ -254,15 +241,26 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         wire_endpoint = get_tp_group().rank_in_group == 0
         if not wire_endpoint:
             return super().sample(hidden_states, input_batch, grammar_output)
+        # #region debug-point A:lwd-sample-split
+        # setup = gather sampled rows; native = super().sample; pack = rank
+        # encode (full-vocab) + DOWN payload build inside _collect.
+        _debug_t0 = time.monotonic()
+        # #endregion
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         valid_rows = input_batch.idx_mapping_np >= 0
         num_draft = input_batch.num_draft_tokens_per_req
         if num_draft is not None:
             num_draft = num_draft.copy()
         self.model_state.clear_lwd_sample_logits()
+        # #region debug-point A:lwd-sample-split
+        _debug_t1 = time.monotonic()
+        # #endregion
         sampler_output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )
+        # #region debug-point A:lwd-sample-split
+        _debug_t2 = time.monotonic()
+        # #endregion
         logits = self.model_state.take_lwd_sample_logits()
         self._lwd_pending_down_payload = None
         if logits is not None:
@@ -280,6 +278,22 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
                 ),
                 input_batch,
             )
+        # #region debug-point A:lwd-sample-split
+        _debug_t3 = time.monotonic()
+        lwd_logger.info(
+            "[Lwd][perf][DEBUG] lwd-sample-split ts=%.3f seqno=%d rows=%d "
+            "valid=%d setup=%.2f native=%.2f pack=%.2f total=%.2fms "
+            "session=ucx-itl-degradation run=pre-fix h=A loc=lwd-sample-split",
+            _debug_t3,
+            getattr(self, "_debug_v2_seqno", -1),
+            sample_hidden_states.shape[0],
+            int(np.count_nonzero(valid_rows)),
+            (_debug_t1 - _debug_t0) * 1000,
+            (_debug_t2 - _debug_t1) * 1000,
+            (_debug_t3 - _debug_t2) * 1000,
+            (_debug_t3 - _debug_t0) * 1000,
+        )
+        # #endregion
         return sampler_output, num_sampled, num_rejected
 
     def take_lwd_pending_down_payload(self) -> list[LwdDownPayload] | None:
