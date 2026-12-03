@@ -1767,6 +1767,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         _debug_lwd_batch = getattr(scheduler_output, "lwd_batch", None)
         _debug_v2_seqno = _debug_lwd_batch.seqno if _debug_lwd_batch is not None else -1
         self._debug_v2_seqno = _debug_v2_seqno
+        # Phase boundaries inside core_execute; defaults cover the dummy path.
+        _debug_v2_update_done = _debug_v2_exec_start
+        _debug_v2_dispatch_done = _debug_v2_exec_start
+        _debug_v2_inputs_done = _debug_v2_exec_start
+        _debug_v2_embeds_done = _debug_v2_exec_start
         # #endregion
         if not dummy_run:
             # Update the request states.
@@ -1781,6 +1786,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.aux_output_connector.begin_step(
                     scheduler_output.aux_output_connector_metadata
                 )
+            # #region debug-point A:v2-update-done
+            _debug_v2_update_done = time.monotonic()
+            # #endregion
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -1838,6 +1846,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+        # #region debug-point A:v2-dispatch-done
+        _debug_v2_dispatch_done = time.monotonic()
+        # #endregion
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -1968,6 +1979,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
+        # #region debug-point A:v2-inputs-done
+        _debug_v2_inputs_done = time.monotonic()
+        # #endregion
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
@@ -1999,6 +2013,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
+        # #region debug-point A:v2-embeds-done
+        _debug_v2_embeds_done = time.monotonic()
+        # #endregion
 
         model_inputs = {
             "input_ids": input_ids,
@@ -2138,9 +2155,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lwd_logger.info(
                 "[Lwd][perf][DEBUG] v2-forward start_ts=%.3f end_ts=%.3f "
                 "seqno=%d req_ids=%s tokens=%d new_reqs=%d has_prefill=%d "
-                "cg_mode=%s prepare=%.2f forward_host=%.2f post=%.2f "
-                "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
-                "loc=v2-generic-forward",
+                "cg_mode=%s update=%.2f dispatch=%.2f input_prep=%.2f "
+                "embeds=%.2f inputs_asm=%.2f forward_host=%.2f post=%.2f "
+                "prepare=%.2f total=%.2fms session=ucx-itl-degradation "
+                "run=pre-fix h=A loc=v2-generic-forward",
                 _debug_v2_exec_start,
                 _debug_v2_end,
                 _debug_v2_seqno,
@@ -2149,9 +2167,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 len(scheduler_output.scheduled_new_reqs),
                 int(batch_req_state.has_prefill) if batch_req_state is not None else 0,
                 batch_desc.cg_mode,
-                (_debug_v2_forward_start - _debug_v2_exec_start) * 1000,
+                (_debug_v2_update_done - _debug_v2_exec_start) * 1000,
+                (_debug_v2_dispatch_done - _debug_v2_update_done) * 1000,
+                (_debug_v2_inputs_done - _debug_v2_dispatch_done) * 1000,
+                (_debug_v2_embeds_done - _debug_v2_inputs_done) * 1000,
+                (_debug_v2_forward_start - _debug_v2_embeds_done) * 1000,
                 (_debug_v2_forward_done - _debug_v2_forward_start) * 1000,
                 (_debug_v2_end - _debug_v2_forward_done) * 1000,
+                (_debug_v2_forward_start - _debug_v2_exec_start) * 1000,
                 (_debug_v2_end - _debug_v2_exec_start) * 1000,
             )
         # #endregion
