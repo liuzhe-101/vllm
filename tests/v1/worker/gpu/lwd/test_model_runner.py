@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import pytest
 import torch
 from transformers import PreTrainedConfig
@@ -18,6 +20,7 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.worker.gpu.lwd.model_runner import (
     LwdCloudModelRunnerV2,
     _validate_lwd_v2_config,
@@ -39,6 +42,25 @@ class _EmbeddingModel(torch.nn.Module):
 class _CustomStateModel(_EmbeddingModel):
     def get_model_state_cls(self) -> type[DefaultModelState]:
         return DefaultModelState
+
+
+class _AlignmentStage:
+    def __init__(self, req_ids: list[str]) -> None:
+        self.consumed = dict.fromkeys(req_ids, 0)
+
+    def consumed_rows(self, req_id: str) -> int:
+        return self.consumed[req_id]
+
+    def recv_rows(self, req_id: str) -> int:
+        return 4
+
+    def rewind_consumed(self, req_id: str, to_rows: int) -> bool:
+        self.consumed[req_id] = to_rows
+        return True
+
+    def skip_consumed(self, req_id: str, to_rows: int) -> bool:
+        self.consumed[req_id] = to_rows
+        return True
 
 
 def _model_config(tmp_path, model_type: str = "qwen3") -> ModelConfig:
@@ -194,3 +216,71 @@ def test_lwd_runner_binds_prompt_stage_with_torch_global_rank(
     runner.load_model(model=runner.model)
 
     assert runner.model_state.lwd_input_assembler._local_rank == 0
+
+
+def _alignment_runner(
+    tmp_path, req_ids: list[str]
+) -> tuple[LwdCloudModelRunnerV2, _AlignmentStage]:
+    config = VllmConfig(model_config=_model_config(tmp_path))
+    runner = LwdCloudModelRunnerV2(config, torch.device("cpu"))
+    worker = WorkerBase(
+        vllm_config=config,
+        local_rank=0,
+        rank=0,
+        distributed_init_method="",
+    )
+    runner.init_lwd_cloud_runner(worker)
+    runner.load_model(model=_EmbeddingModel())
+    for req_id in req_ids:
+        runner.req_states.add_request(
+            req_id=req_id,
+            prompt_len=4,
+            all_token_ids=[1, 2, 3, 4],
+            num_computed_tokens=0,
+            max_tokens=4,
+        )
+    stage = _AlignmentStage(req_ids)
+    runner.model_state.bind_lwd_prompt_stage(stage)
+    return runner, stage
+
+
+def _cached_output(req_ids: list[str], computed: list[int]) -> SchedulerOutput:
+    return replace(
+        SchedulerOutput.make_empty(),
+        scheduled_cached_reqs=CachedRequestData(
+            req_ids=req_ids,
+            resumed_req_ids=set(),
+            new_token_ids=[[] for _ in req_ids],
+            all_token_ids={},
+            new_block_ids=[None] * len(req_ids),
+            num_computed_tokens=computed,
+            num_output_tokens=[1] * len(req_ids),
+        ),
+        num_scheduled_tokens=dict.fromkeys(req_ids, 1),
+        total_num_scheduled_tokens=len(req_ids),
+    )
+
+
+@pytest.mark.parametrize(
+    "req_ids,computed,initial,expected",
+    [
+        (["r"], [4], [2], [2]),
+        (["r"], [1], [3], [1]),
+        (["r0", "r1"], [1, 4], [3, 2], [1, 4]),
+    ],
+    ids=["pure-decode", "cached-prefill", "mixed-prefill-decode"],
+)
+def test_update_requests_aligns_only_unfinished_cached_prompts(
+    tmp_path,
+    distributed_runtime,
+    req_ids: list[str],
+    computed: list[int],
+    initial: list[int],
+    expected: list[int],
+) -> None:
+    runner, stage = _alignment_runner(tmp_path, req_ids)
+    stage.consumed = dict(zip(req_ids, initial, strict=True))
+
+    runner.update_requests(_cached_output(req_ids, computed))
+
+    assert list(stage.consumed.values()) == expected

@@ -155,41 +155,52 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         # #endregion
         if self.worker is None:
             return
-        view = LwdCloudBatchView(
-            req_ids=list(scheduler_output.scheduled_cached_reqs.req_ids),
-            idx_mapping_np=np.array(
-                [
-                    self.req_states.req_id_to_index[req_id]
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids
-                ],
-                dtype=np.intp,
-            ),
-            num_scheduled_tokens=np.array(
-                [
-                    scheduler_output.num_scheduled_tokens[req_id]
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids
-                ],
-                dtype=np.int32,
-            ),
-            num_computed_tokens_np=np.array(
-                scheduler_output.scheduled_cached_reqs.num_computed_tokens,
-                dtype=np.int32,
-            ),
-            prefill_len_np=np.array(
-                [
-                    self.req_states.prefill_len.np[
-                        self.req_states.req_id_to_index[req_id]
-                    ]
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids
-                ],
-                dtype=np.int32,
-            ),
-            query_start_loc_np=np.array([], dtype=np.int32),
+        cached_reqs = scheduler_output.scheduled_cached_reqs
+        needs_align = any(
+            computed
+            < self.req_states.prefill_len.np[self.req_states.req_id_to_index[req_id]]
+            for req_id, computed in zip(
+                cached_reqs.req_ids, cached_reqs.num_computed_tokens
+            )
         )
+        view: LwdCloudBatchView | None = None
+        if needs_align:
+            view = LwdCloudBatchView(
+                req_ids=list(cached_reqs.req_ids),
+                idx_mapping_np=np.array(
+                    [
+                        self.req_states.req_id_to_index[req_id]
+                        for req_id in cached_reqs.req_ids
+                    ],
+                    dtype=np.intp,
+                ),
+                num_scheduled_tokens=np.array(
+                    [
+                        scheduler_output.num_scheduled_tokens[req_id]
+                        for req_id in cached_reqs.req_ids
+                    ],
+                    dtype=np.int32,
+                ),
+                num_computed_tokens_np=np.array(
+                    cached_reqs.num_computed_tokens,
+                    dtype=np.int32,
+                ),
+                prefill_len_np=np.array(
+                    [
+                        self.req_states.prefill_len.np[
+                            self.req_states.req_id_to_index[req_id]
+                        ]
+                        for req_id in cached_reqs.req_ids
+                    ],
+                    dtype=np.int32,
+                ),
+                query_start_loc_np=np.array([], dtype=np.int32),
+            )
         # #region debug-point A:lwd-update-reqs
         _debug_t_view = time.monotonic()
         # #endregion
-        self.model_state.lwd_input_assembler.align_consumed(view)
+        if view is not None:
+            self.model_state.lwd_input_assembler.align_consumed(view)
         # #region debug-point A:lwd-update-reqs
         _debug_t_align = time.monotonic()
         lwd_logger.info(

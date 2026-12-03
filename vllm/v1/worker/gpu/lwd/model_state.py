@@ -108,17 +108,19 @@ class LwdCloudModelStateMixin(DefaultModelState):
         _debug_prefill_rows = 0
         # #endregion
         num_tokens = input_batch.num_tokens
-        safe_input_ids = input_batch.input_ids[:num_tokens].clone()
-        for index, req_id in enumerate(input_batch.req_ids):
-            del req_id
-            start = int(input_batch.query_start_loc_np[index])
-            end = int(input_batch.query_start_loc_np[index + 1])
-            prompt_len = int(input_batch.prefill_len_np[index])
-            computed = int(input_batch.num_computed_tokens_np[index])
-            prompt_rows = min(max(prompt_len - computed, 0), end - start)
-            if prompt_rows > 0:
-                _debug_prefill_rows += prompt_rows
-                safe_input_ids[start : start + prompt_rows] = 0
+        safe_input_ids = input_batch.input_ids[:num_tokens]
+        if input_batch.has_prefill:
+            safe_input_ids = safe_input_ids.clone()
+            for index, req_id in enumerate(input_batch.req_ids):
+                del req_id
+                start = int(input_batch.query_start_loc_np[index])
+                end = int(input_batch.query_start_loc_np[index + 1])
+                prompt_len = int(input_batch.prefill_len_np[index])
+                computed = int(input_batch.num_computed_tokens_np[index])
+                prompt_rows = min(max(prompt_len - computed, 0), end - start)
+                if prompt_rows > 0:
+                    _debug_prefill_rows += prompt_rows
+                    safe_input_ids[start : start + prompt_rows] = 0
         # #region debug-point A:lwd-prepare-embeds
         _debug_t_mask = time.monotonic()
         # #endregion
