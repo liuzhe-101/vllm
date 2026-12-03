@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -12,7 +11,6 @@ import numpy as np
 import torch
 
 from vllm.lora.request import LoRARequest
-from vllm.lwd_logger import lwd_logger
 from vllm.outputs import (
     STREAM_FINISHED,
     CompletionOutput,
@@ -763,11 +761,6 @@ class OutputProcessor:
                 # Ignore output for already-aborted request.
                 continue
 
-            # #region debug-point D:request-output-start
-            _t_req_output = time.monotonic()
-            _was_prefilling = req_state.is_prefilling
-            # #endregion
-
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
                 # Rejected on arrival, e.g. by a paused engine; nothing was run.
@@ -871,29 +864,6 @@ class OutputProcessor:
                 else:
                     # LLMEngine: return list of RequestOutputs.
                     request_outputs.append(request_output)
-                # #region debug-point D:output-publish
-                _accepted_tokens = len(new_token_ids)
-                _t_publish = time.monotonic()
-                _core_to_publish = (
-                    (_t_publish - engine_core_timestamp) * 1000
-                    if engine_core_timestamp is not None
-                    else -1.0
-                )
-                lwd_logger.info(
-                    "[Lwd][perf][DEBUG] output-publish ts=%.3f req_id=%s "
-                    "phase=%s accepted=%d finished=%d process=%.2f "
-                    "core_to_publish=%.2fms sink=%s session=ucx-itl-degradation "
-                    "run=pre-fix h=D loc=output-processor-publish",
-                    _t_publish,
-                    req_id,
-                    "prefill" if _was_prefilling else "decode",
-                    _accepted_tokens,
-                    int(request_output.finished),
-                    (_t_publish - _t_req_output) * 1000,
-                    _core_to_publish,
-                    "async_queue" if req_state.queue is not None else "return_list",
-                )
-                # #endregion
 
             # Free completed requests.
             if finish_reason is not None:

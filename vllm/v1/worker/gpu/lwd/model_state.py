@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +9,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
-from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.lwd.cloud_input import (
@@ -103,10 +101,6 @@ class LwdCloudModelStateMixin(DefaultModelState):
         req_states: RequestState,
     ) -> torch.Tensor:
         del scheduled_encoder_inputs
-        # #region debug-point A:lwd-prepare-embeds
-        _debug_t0 = time.monotonic()
-        _debug_prefill_rows = 0
-        # #endregion
         num_tokens = input_batch.num_tokens
         safe_input_ids = input_batch.input_ids[:num_tokens]
         if input_batch.has_prefill:
@@ -119,16 +113,9 @@ class LwdCloudModelStateMixin(DefaultModelState):
                 computed = int(input_batch.num_computed_tokens_np[index])
                 prompt_rows = min(max(prompt_len - computed, 0), end - start)
                 if prompt_rows > 0:
-                    _debug_prefill_rows += prompt_rows
                     safe_input_ids[start : start + prompt_rows] = 0
-        # #region debug-point A:lwd-prepare-embeds
-        _debug_t_mask = time.monotonic()
-        # #endregion
         input_embeddings = self.model.embed_input_ids(safe_input_ids)
         self.remote_inputs_embeds[:num_tokens].copy_(input_embeddings)
-        # #region debug-point A:lwd-prepare-embeds
-        _debug_t_embed = time.monotonic()
-        # #endregion
         view = LwdCloudBatchView(
             req_ids=list(input_batch.req_ids),
             idx_mapping_np=input_batch.idx_mapping_np,
@@ -137,33 +124,12 @@ class LwdCloudModelStateMixin(DefaultModelState):
             prefill_len_np=input_batch.prefill_len_np,
             query_start_loc_np=input_batch.query_start_loc_np,
         )
-        # #region debug-point A:lwd-prepare-embeds
-        _debug_t_view = time.monotonic()
-        # #endregion
         self.lwd_input_assembler.stage_prompt_window(
             view,
             self.remote_inputs_embeds,
             self.next_prompt_embeds,
             input_batch.input_ids[:num_tokens],
         )
-        # #region debug-point A:lwd-prepare-embeds
-        _debug_t_stage = time.monotonic()
-        lwd_logger.info(
-            "[Lwd][perf][DEBUG] lwd-prepare-embeds ts=%.3f tokens=%d reqs=%d "
-            "prefill_rows=%d mask=%.2f embed=%.2f view=%.2f stage=%.2f "
-            "total=%.2fms session=ucx-itl-degradation run=pre-fix h=A "
-            "loc=lwd-prepare-embeds",
-            _debug_t_stage,
-            num_tokens,
-            len(input_batch.req_ids),
-            _debug_prefill_rows,
-            (_debug_t_mask - _debug_t0) * 1000,
-            (_debug_t_embed - _debug_t_mask) * 1000,
-            (_debug_t_view - _debug_t_embed) * 1000,
-            (_debug_t_stage - _debug_t_view) * 1000,
-            (_debug_t_stage - _debug_t0) * 1000,
-        )
-        # #endregion
         return self.remote_inputs_embeds[: input_batch.num_tokens_after_padding]
 
     def capture_sample_logits(self, logits: torch.Tensor) -> None:
