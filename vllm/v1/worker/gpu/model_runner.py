@@ -1772,6 +1772,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         _debug_v2_dispatch_done = _debug_v2_exec_start
         _debug_v2_inputs_done = _debug_v2_exec_start
         _debug_v2_embeds_done = _debug_v2_exec_start
+        _debug_v2_preprocess_ms = 0.0
+        _debug_v2_attn_meta_ms = 0.0
+        self._debug_v2_seq_sync_ms = 0.0
         # #endregion
         if not dummy_run:
             # Update the request states.
@@ -1880,12 +1883,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
             # boundary reset is visible to the attention metadata.
+            _debug_v2_preprocess_start = time.monotonic()
             self.model_state.preprocess_state(
                 input_batch,
                 block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
             )
+            _debug_v2_preprocess_ms = (
+                time.monotonic() - _debug_v2_preprocess_start
+            ) * 1000
 
             if self.lora_config:
                 # Activate LoRA adapters.
@@ -1977,6 +1984,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            _debug_v2_attn_meta_start = time.monotonic()
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,
                 batch_desc.cg_mode,
@@ -1989,6 +1997,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
+            _debug_v2_attn_meta_ms = (
+                time.monotonic() - _debug_v2_attn_meta_start
+            ) * 1000
         # #region debug-point A:v2-inputs-done
         _debug_v2_inputs_done = time.monotonic()
         # #endregion
@@ -2162,11 +2173,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # #region debug-point A:v2-forward-summary
         if not dummy_run and not is_profile:
             _debug_v2_end = time.monotonic()
+            _debug_v2_input_prep_ms = (
+                _debug_v2_inputs_done - _debug_v2_dispatch_done
+            ) * 1000
+            _debug_v2_prep_inputs_ms = (
+                _debug_v2_prep_inputs_done - _debug_v2_dispatch_done
+            ) * 1000
+            _debug_v2_prep_attn_ms = (
+                _debug_v2_prep_attn_done - _debug_v2_prep_inputs_done
+            ) * 1000
+            _debug_v2_native_inputs_ms = (
+                _debug_v2_prep_inputs_ms - self._debug_v2_seq_sync_ms
+            )
+            _debug_v2_prep_other_ms = (
+                _debug_v2_input_prep_ms
+                - _debug_v2_prep_inputs_ms
+                - _debug_v2_prep_attn_ms
+                - _debug_v2_preprocess_ms
+                - _debug_v2_attn_meta_ms
+            )
             lwd_logger.info(
                 "[Lwd][perf][DEBUG] v2-forward start_ts=%.3f end_ts=%.3f "
                 "seqno=%d req_ids=%s tokens=%d new_reqs=%d has_prefill=%d "
                 "cg_mode=%s update=%.2f dispatch=%.2f input_prep=%.2f "
-                "prep_inputs=%.2f prep_attn=%.2f "
+                "prep_inputs=%.2f seq_sync=%.2f native_inputs=%.2f prep_attn=%.2f "
+                "preprocess=%.2f attn_meta=%.2f prep_other=%.2f "
                 "embeds=%.2f inputs_asm=%.2f forward_host=%.2f post=%.2f "
                 "prepare=%.2f total=%.2fms session=ucx-itl-degradation "
                 "run=pre-fix h=A loc=v2-generic-forward",
@@ -2180,9 +2211,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.cg_mode,
                 (_debug_v2_update_done - _debug_v2_exec_start) * 1000,
                 (_debug_v2_dispatch_done - _debug_v2_update_done) * 1000,
-                (_debug_v2_inputs_done - _debug_v2_dispatch_done) * 1000,
-                (_debug_v2_prep_inputs_done - _debug_v2_dispatch_done) * 1000,
-                (_debug_v2_prep_attn_done - _debug_v2_prep_inputs_done) * 1000,
+                _debug_v2_input_prep_ms,
+                _debug_v2_prep_inputs_ms,
+                self._debug_v2_seq_sync_ms,
+                _debug_v2_native_inputs_ms,
+                _debug_v2_prep_attn_ms,
+                _debug_v2_preprocess_ms,
+                _debug_v2_attn_meta_ms,
+                _debug_v2_prep_other_ms,
                 (_debug_v2_embeds_done - _debug_v2_inputs_done) * 1000,
                 (_debug_v2_forward_start - _debug_v2_embeds_done) * 1000,
                 (_debug_v2_forward_done - _debug_v2_forward_start) * 1000,
