@@ -72,38 +72,6 @@ from vllm.v1.request import Request
 # Sleep between retries of a full outbound queue: step metadata must not be
 # lost, the edge posts its receive of the exact size from it.
 _LWD_SEND_RETRY_SLEEP_S = 0.05
-# Debug-level cloud concurrency snapshot interval.
-_LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
-
-
-def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None:
-    """Full-payload log of one cloud->edge control-plane message once queued
-    for the peer; pairs with the edge-side `[edge] c2e received` log. The
-    per-step c2e notify gets per-row detail (top tree / token payloads are
-    reduced to lengths to bound log volume)."""
-    if isinstance(message, LwdC2eNotify):
-        lwd_logger.debug(
-            "[LWD][cloud] c2e sent to edge %s seqno=%d reqs=%d hidden_numel=%d "
-            "req_ids=%s accepted=%s finish=%s nonces=%s top_tree_lens=%s "
-            "token_lens=%s",
-            peer,
-            message.down_seqno,
-            len(message.req_ids),
-            message.hidden_num_elements,
-            message.req_ids,
-            message.num_accepted_tokens,
-            message.finish_reasons,
-            message.prefix_nonces,
-            [len(top) for top in message.top_id_ths],
-            [len(tokens) for tokens in message.token_ids],
-        )
-    else:
-        lwd_logger.debug(
-            "[LWD][cloud] %s sent to edge %s: %s",
-            type(message).__name__,
-            peer,
-            message,
-        )
 
 
 class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
@@ -256,7 +224,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 name="lwd-ctrl-wake",
                 daemon=True,
             ).start()
-        self._lwd_cloud_conc_last_log = 0.0
         self._lwd_engine_index = int(
             self.vllm_config.parallel_config.data_parallel_index
         )
@@ -328,7 +295,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 )
                 return
             time.sleep(_LWD_SEND_RETRY_SLEEP_S)
-        _lwd_log_sent_to_edge(peer, message)
 
     def _lwd_prefix_replay_start(self, request: Request, hit_tokens: int) -> int:
         connector = self.scheduler.connector
@@ -520,11 +486,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def _lwd_handle_edge_message(
         self, peer: LwdPeer, msg: LwdEdgeToCloudMessage
     ) -> None:
-        lwd_logger.info(
-            "[LWD][cloud] ingest msg=%s seqno=%s",
-            type(msg).__name__,
-            getattr(msg, "seqno", "-"),
-        )
         connection_id = self._lwd_connection_of(peer)
         if connection_id in self._lwd_ledger.failed_connections:
             if isinstance(msg, LwdRequestNotify):
@@ -600,12 +561,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         )
 
         num_tokens = sum(item.num_tokens for item in items)
-        lwd_logger.info(
-            "[LWD][pre-recv] HINT seqno=%d num_tokens=%d ts=%.3f",
-            notify.seqno,
-            num_tokens,
-            time.monotonic(),
-        )
         hint_fields: dict[str, Any] = {
             "req_ids": request_ids,
             "rows": [item.num_tokens for item in items],
@@ -918,12 +873,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         advanced = record_irecv_completions(watermark_items)
         for connection, _, seqno in advanced:
             self._lwd_ledger.complete_seqno(connection, seqno)
-        lwd_logger.info(
-            "[LWD][pre-recv] DRAIN n=%d advanced=%s ts=%.3f",
-            len(watermark_items),
-            advanced,
-            time.monotonic(),
-        )
 
     def _lwd_fail_connection(
         self, connection: LwdConnectionId, seqno: int, error: Any
@@ -961,7 +910,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request_ids = pending.get(seqno)
         if not arrived or request_ids is None:
             return
-        touched: list[tuple[str, int, int]] = []
         for request_id, rows in arrived:
             try:
                 request_id, rows = str(request_id), int(rows)
@@ -976,40 +924,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             previous = self.scheduler.lwd_recv_rows.get(request_id, 0)
             if rows > previous:
                 self.scheduler.lwd_recv_rows[request_id] = rows
-                touched.append((request_id, previous, rows))
-        if touched:
-            lwd_logger.info("[LWD][cloud] arrival high watermarks updated: %s", touched)
-
-    def _lwd_log_cloud_concurrency(self) -> None:
-        """Debug-level snapshot of this engine's concurrency: how many
-        requests it is running right now, plus the backlog and the KV
-        cache occupancy they hold."""
-        now = time.monotonic()
-        if now - self._lwd_cloud_conc_last_log < _LWD_CLOUD_CONC_LOG_INTERVAL_S:
-            return
-        self._lwd_cloud_conc_last_log = now
-        scheduler = self.scheduler
-        block_pool = scheduler.kv_cache_manager.block_pool
-        lwd_logger.debug(
-            "[LWD][dbg] cloud concurrency cloud_id=%d engine=%d running=%d "
-            "waiting=%d skipped=%d total=%d step=%d | kv_cache usage=%.1f%% "
-            "free=%d total=%d",
-            self.lwd_config.instance_id,
-            self._lwd_engine_index,
-            len(scheduler.running),
-            len(scheduler.waiting),
-            len(scheduler.deferred_waiting),
-            len(scheduler.requests),
-            scheduler.current_step,
-            block_pool.get_usage() * 100.0,
-            block_pool.get_num_free_blocks(),
-            max(0, block_pool.num_gpu_blocks - 1),
-        )
 
     def post_step(self, model_executed: bool) -> None:
         """Flush pending c2e to the edge at the end of the step (the
         scheduler only queues them; both native step paths reach this hook)."""
-        self._lwd_log_cloud_concurrency()
         if self.scheduler.pending_c2e:
             finished_ids: list[str] = []
             for notify in self.scheduler.pending_c2e:

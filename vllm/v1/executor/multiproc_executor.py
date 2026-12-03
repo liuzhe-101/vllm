@@ -43,7 +43,6 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.logger import configure_logging, init_logger
-from vllm.lwd_logger import lwd_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
@@ -1169,7 +1168,6 @@ class WorkerProc:
             buf = buffers[connection] = torch.empty(
                 max(n_meta, 4096), dtype=torch.int32, pin_memory=True
             )
-        started = time.monotonic()
         with torch.npu.stream(stream):
             stream.wait_event(ready_event)
             buf[:n_dev].copy_(meta_dev, non_blocking=True)
@@ -1178,12 +1176,6 @@ class WorkerProc:
         done.synchronize()
         if n_seg:
             buf.numpy()[n_dev:n_meta] = seg_lens_host
-        lwd_logger.info(
-            "[Lwd][perf] meta-harvest connection=%s dur=%.2fms ts=%.3f",
-            connection,
-            (time.monotonic() - started) * 1000,
-            time.monotonic(),
-        )
         return (buf[:n_meta], req_ids, hidden_numel, seqno, connection)
 
     def handle_output(self, output: Any):

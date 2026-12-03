@@ -86,8 +86,6 @@ class LwdBaseEngineCore(EngineCoreProc):
         self._lwd_dp_size = lwd_dp_size
         self._lwd_control_plane: LwdControlPlane | None = None
         self._lwd_sender: LwdControlSender | None = None
-        # has_work state at the last transition log; None = not logged yet.
-        self._lwd_last_has_work_state: tuple[bool, bool, bool] | None = None
         vllm_config = kwargs["vllm_config"]
         scheduler_config = vllm_config.scheduler_config
         scheduler_config.scheduler_cls = self.lwd_scheduler_cls
@@ -192,19 +190,11 @@ class LwdBaseEngineCore(EngineCoreProc):
             super()._handle_client_request(request_type, request)
 
     def has_work(self) -> bool:
-        """Native three-source check, logging its transitions (lwd_logger,
-        level VLLM_LWD_LOG_LEVEL, silent by default)."""
         state = (
             self.engines_running,
             self.scheduler.has_requests(),
             bool(self.batch_queue),
         )
-        if state != self._lwd_last_has_work_state:
-            lwd_logger.info(
-                "[has_work] engines_running=%s has_requests=%s batch_queue=%s",
-                *state,
-            )
-            self._lwd_last_has_work_state = state
         return any(state)
 
     def shutdown(self) -> None:

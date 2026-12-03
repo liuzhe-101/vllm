@@ -832,13 +832,6 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         account = self._lwd_accounts[dp_idx]
         seqno = account.take_seqno()
         assert self.lwd_send_to_cloud is not None, "cloud not connected"
-        lwd_logger.info(
-            "[edge] range announced %s seqno=%d reqs=%d tokens=%d",
-            dp_idx,
-            seqno,
-            len(items),
-            sum(i.num_tokens for i in items),
-        )
         self.lwd_send_to_cloud(dp_idx, LwdRangeNotify(seqno=seqno, items=items))
         account.register_batch(seqno, set(req_ids))
         # On successful send, assemble the EMBED batch and attach it to SO:
