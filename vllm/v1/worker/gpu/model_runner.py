@@ -2080,6 +2080,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # #endregion
         self.step_timing.forward_start()
 
+        # #region debug-point A:v2-dev-forward-events
+        # Device-side step timer: ev0/ev1 bracket the forward submission. The
+        # consumer (Ascend _update_seq_lens_cpu) reads elapsed after the next
+        # step's existing synchronize, so no extra blocking is introduced.
+        if not dummy_run and not is_profile:
+            self._debug_v2_dev_ev0 = torch.cuda.Event()
+            self._debug_v2_dev_ev0.record()
+        # #endregion
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2132,6 +2141,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_connector.finish_forward()
         # #region debug-point A:v2-forward-done
         _debug_v2_forward_done = time.monotonic()
+        # #endregion
+        # #region debug-point A:v2-dev-forward-events
+        if not dummy_run and not is_profile:
+            self._debug_v2_dev_ev1 = torch.cuda.Event()
+            self._debug_v2_dev_ev1.record()
         # #endregion
 
         if self.is_last_pp_rank:
