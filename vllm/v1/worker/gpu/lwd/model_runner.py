@@ -263,7 +263,11 @@ class LwdCloudModelRunnerMixin(GPUModelRunner):
         # #endregion
         logits = self.model_state.take_lwd_sample_logits()
         self._lwd_pending_down_payload = None
-        if logits is not None:
+        # EXPERIMENT(lwd decode-gap) round 2: also skip the rank-encode +
+        # DOWN pack kernels (round 1 kept them while skipping the UCX submit
+        # and seq_sync did not move, ruling out transfer contention).
+        # Remove after the measurement round.
+        if False and logits is not None:
             if logits.shape[0] != sample_hidden_states.shape[0]:
                 raise RuntimeError("[LWD] captured logits do not match sampled rows")
             self._lwd_pending_down_payload = self._lwd_collect_down_payloads(
