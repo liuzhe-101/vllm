@@ -35,7 +35,8 @@ def _engine() -> Any:
         connections=[
             SimpleNamespace(cloud_id=0, dp_idx=0, connection_id=CLOUD_0),
             SimpleNamespace(cloud_id=1, dp_idx=0, connection_id=CLOUD_1),
-        ]
+        ],
+        topology=SimpleNamespace(dynamic_membership=False, qos=None),
     )
     engine.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=64)
@@ -43,6 +44,7 @@ def _engine() -> Any:
     engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
     engine._lwd_heartbeat.note_adopted(CLOUD_0)
     engine._lwd_runtime_connections = {}
+    engine._lwd_draining_connections = set()
     # Cloud 0 is the accepted startup subset; cloud 1 starts later.
     engine._lwd_clouds = {CLOUD_0: SimpleNamespace(instance_id=0, dp_rank=0)}
     engine._lwd_cloud_params = {}
