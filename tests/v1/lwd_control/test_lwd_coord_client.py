@@ -38,9 +38,7 @@ def test_stats_socket_open_retries_a_transient_emfile(
                     raise zmq.ZMQError(zmq.EMFILE)
                 return real_ctx.socket(kind)
 
-        monkeypatch.setattr(
-            zmq.Context, "instance", staticmethod(lambda: _AtFdLimit())
-        )
+        monkeypatch.setattr(zmq.Context, "instance", staticmethod(lambda: _AtFdLimit()))
         monkeypatch.setattr(lwd_coord_client, "_LWD_STATS_RETRY_S", 0.01)
 
         socket = client._open_stats_socket()
