@@ -40,6 +40,7 @@ identity for this protocol.
 from __future__ import annotations
 
 import threading
+import time
 
 import msgspec
 import zmq
@@ -48,6 +49,7 @@ from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_transport import lwd_apply_ctrl_qos
 
 _LWD_STATS_POLL_MS = 50
+_LWD_STATS_RETRY_S = 1.0
 _LWD_SHUTDOWN_JOIN_S = 1.0
 
 
@@ -96,6 +98,36 @@ class LwdCoordClient:
                 "[coord] FIRST_REQ of dp%d dropped", self._dp_idx, exc_info=True
             )
 
+    def _open_stats_socket(self) -> zmq.Socket | None:
+        """Open the stats socket, retrying while the open keeps failing:
+        a file-descriptor budget exhausted elsewhere in the process (or a
+        full zmq context) at adopt time must not kill this thread and
+        silence the connection's stats forever. None once shutdown is
+        requested."""
+        while not self._closed:
+            socket: zmq.Socket | None = None
+            try:
+                socket = zmq.Context.instance().socket(zmq.XSUB)
+                # Inter-node control link: carry the topology's ctrl-plane
+                # DSCP.
+                lwd_apply_ctrl_qos(socket, self._ctrl_tos)
+                socket.connect(self._stats_addr)
+                socket.send(b"\x01")  # subscribe to everything
+                return socket
+            except zmq.ZMQError:
+                if socket is not None:
+                    socket.close(linger=0)
+                if self._closed:
+                    return None
+                lwd_logger.warning(
+                    "[coord] dp%d stats socket open failed; retry in %.1fs",
+                    self._dp_idx,
+                    _LWD_STATS_RETRY_S,
+                    exc_info=True,
+                )
+                time.sleep(_LWD_STATS_RETRY_S)
+        return None
+
     def _stats_loop(self) -> None:
         """Downstream stats (reconciliation log only): counts are the
         engines' [waiting, running], the anchor for manual comparison with
@@ -104,11 +136,9 @@ class LwdCoordClient:
         The socket is opened and closed here, so no other thread ever
         touches it; the poll slices now only bound how long shutdown waits.
         """
-        socket = zmq.Context.instance().socket(zmq.XSUB)
-        # Inter-node control link: carry the topology's ctrl-plane DSCP.
-        lwd_apply_ctrl_qos(socket, self._ctrl_tos)
-        socket.connect(self._stats_addr)
-        socket.send(b"\x01")  # subscribe to everything
+        socket = self._open_stats_socket()
+        if socket is None:
+            return
         try:
             while not self._closed:
                 try:

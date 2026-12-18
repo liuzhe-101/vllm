@@ -588,12 +588,20 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         later is adopted on the control-plane IO thread when its
         scheduling limits arrive — its handshake keeps being retried by
         the periodic HELLO (elastic partial start). Idempotent: a
-        re-arrival just refreshes the state."""
+        re-arrival refreshes the state and replaces the coordinator
+        client."""
         self._lwd_check_cloud_params(connection, params)
         self._lwd_clouds[connection] = peer
         self._lwd_heartbeat.note_adopted(connection)
         if params.dp_coordinator_addr:
             tos = lwd_ctrl_tos(self.lwd_config)
+            # The cloud re-sends its limits on every fresh registration
+            # or session replacement, and init adopts twice. The replaced
+            # client owns two sockets and a stats thread: overwriting the
+            # entry without closing it leaks all three per re-arrival.
+            old = self._lwd_coord_clients.get(connection)
+            if old is not None:
+                old.shutdown()
             self._lwd_coord_clients[connection] = LwdCoordClient(
                 connection.dp_idx, params.dp_coordinator_addr, tos
             )

@@ -52,11 +52,12 @@ def _engine() -> Any:
     return engine
 
 
-def _params() -> LwdCloudParamsNotify:
+def _params(dp_coordinator_addr: str = "") -> LwdCloudParamsNotify:
     return LwdCloudParamsNotify(
         max_num_batched_tokens=8192,
         max_num_seqs=64,
         num_speculative_tokens=0,
+        dp_coordinator_addr=dp_coordinator_addr,
         prefix_hash_block_size=128,
     )
 
@@ -86,6 +87,35 @@ def test_late_cloud_params_adopt_the_connection() -> None:
     # refresh) just refreshes the same state.
     assert engine._lwd_dispatch_message(peer, msg, LwdExtra())
     assert len(engine._lwd_clouds) == 2
+
+
+def test_readopt_replaces_the_coord_client_without_leaking_it() -> None:
+    """The cloud re-sends its limits on every fresh registration or
+    session replacement (and init adopts twice). The re-adopted client
+    must replace — not orphan — the previous one: its two sockets and its
+    stats thread die with it, or they leak per re-arrival until the
+    process runs out of file descriptors."""
+    engine = _engine()
+    engine.scheduler = SimpleNamespace(
+        lwd_update_cloud_params=lambda connection, params: None
+    )
+    peer = SimpleNamespace(instance_id=1, dp_rank=0)
+    msg = _params(dp_coordinator_addr="tcp://127.0.0.1:15674")
+    try:
+        assert engine._lwd_dispatch_message(peer, msg, LwdExtra())
+        first = engine._lwd_coord_clients[CLOUD_1]
+        assert not first._closed
+
+        assert engine._lwd_dispatch_message(peer, msg, LwdExtra())
+
+        second = engine._lwd_coord_clients[CLOUD_1]
+        assert second is not first
+        assert first._closed  # the replaced client was shut down
+        assert not second._closed
+    finally:
+        client = engine._lwd_coord_clients.get(CLOUD_1)
+        if client is not None:
+            client.shutdown()
 
 
 def test_config_mismatch_on_adoption_fails_loudly() -> None:
