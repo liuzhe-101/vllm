@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from collections.abc import Callable
@@ -312,6 +313,7 @@ class LwdEdgeExecutionMixin:
             tid for token_ids in batch_meta.token_ids for tid in token_ids
         ]
         lwd_logger.debug("[Lwd][edge-worker] embed token_ids=%s", flat_token_ids)
+        self._lwd_trace_engram_tail(batch_meta)
         token_ids_tensor = self._lwd_embed_ids_h2d(flat_token_ids)
         _t0 = time.monotonic()
         # Multimodal merge: when any request in the batch carries mm data,
@@ -365,6 +367,40 @@ class LwdEdgeExecutionMixin:
             len(flat_token_ids),
         )
         return self._lwd_watermarked_output(connection)
+
+    def _lwd_trace_engram_tail(self, batch_meta: LwdEmbedBatch) -> None:
+        """Log the tail rows each chunk carries, for pairing with the cloud's
+        Engram tail-miss report.
+
+        The cloud reports a missed tail row by prompt position and by the
+        digest of the bits it received, and holds no prompt ids: the token id
+        of the same position lives here. Digesting the edge's own table row
+        for that id and comparing it with the cloud's digest settles whether
+        the row arrived corrupted or matches no table row at all. Debug only:
+        it lists prompt ids, and the level check keeps normal runs from
+        building the rows at all.
+        """
+        hasher = self.engram_hasher
+        if hasher is None or not lwd_logger.isEnabledFor(logging.DEBUG):
+            return
+        for req_id, token_ids, start in zip(
+            batch_meta.req_ids, batch_meta.token_ids, batch_meta.prompt_offsets
+        ):
+            prompt_len = len(self._lwd_engram_prompts.get(req_id, ()))
+            end = start + len(token_ids)
+            tail_start = max(start, prompt_len - hasher.lookback_depth)
+            rows = [
+                (position, token_ids[position - start])
+                for position in range(tail_start, min(end, prompt_len))
+            ]
+            if rows:
+                lwd_logger.debug(
+                    "[engram] edge tail req=%s start=%d prompt_len=%d rows=%s",
+                    req_id,
+                    start,
+                    prompt_len,
+                    rows,
+                )
 
     def _lwd_build_up_payload(
         self,
